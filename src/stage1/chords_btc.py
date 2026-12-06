@@ -143,7 +143,9 @@ def extract_btc_chord_probs(
             for start in range(0, len(feat_pad), timestep):
                 chunk = torch.from_numpy(feat_pad[start : start + timestep]).unsqueeze(0).to(device)
                 x = model.self_attn_layers(chunk)
-                logits = model.output_layer(x)
+                if isinstance(x, (tuple, list)):
+                    x = x[0]
+                logits = model.output_layer.output_projection(x)
                 probs = F.softmax(logits, dim=-1)[0].detach().cpu().numpy().astype(np.float32)
                 probs_list.append(probs)
 
