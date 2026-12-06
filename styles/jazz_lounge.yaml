@@ -1,0 +1,19 @@
+name: jazz_lounge
+description: "Warm jazz lounge arrangement with 7th/9th shell voicings, subtle swing, and crisp pedal articulation."
+textures_by_tier:
+  0: sparse_open
+  1: jazz_shell
+  2: jazz_shell
+  3: broken_8th
+rh_inner_harmony_min_tier: 1
+climax_octave_melody: false
+melody_vel_range: [76, 98]
+bass_vel_range: [54, 68]
+inner_vel_range: [44, 56]
+low_bass_midi_cap: 52
+low_bass_vel_cap: 68
+pedal_release_offset_ms: 0
+pedal_press_delay_ms: 70
+pedal_enabled: true
+fill_enabled: true
+swing_ratio: 0.14

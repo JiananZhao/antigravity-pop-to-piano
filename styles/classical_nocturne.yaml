@@ -1,0 +1,19 @@
+name: classical_nocturne
+description: "Chopin-inspired lyrical nocturne with wide sweeping left-hand arpeggios and cantabile phrasing."
+textures_by_tier:
+  0: sparse_open
+  1: flowing_arpeggio
+  2: climax_sweep
+  3: climax_sweep
+rh_inner_harmony_min_tier: 2
+climax_octave_melody: false
+melody_vel_range: [76, 100]
+bass_vel_range: [52, 68]
+inner_vel_range: [42, 56]
+low_bass_midi_cap: 52
+low_bass_vel_cap: 68
+pedal_release_offset_ms: 0
+pedal_press_delay_ms: 60
+pedal_enabled: true
+fill_enabled: true
+swing_ratio: 0.0

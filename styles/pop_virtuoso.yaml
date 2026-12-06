@@ -1,0 +1,19 @@
+name: pop_virtuoso
+description: "Expressive concert-pop arrangement with driving 8th-note momentum, octave melody climaxes, and rich inner voicings."
+textures_by_tier:
+  0: broken_8th
+  1: flowing_arpeggio
+  2: driving_8th
+  3: climax_sweep
+rh_inner_harmony_min_tier: 1
+climax_octave_melody: true
+melody_vel_range: [84, 112]
+bass_vel_range: [58, 74]
+inner_vel_range: [48, 64]
+low_bass_midi_cap: 52
+low_bass_vel_cap: 72
+pedal_release_offset_ms: 0
+pedal_press_delay_ms: 55
+pedal_enabled: true
+fill_enabled: true
+swing_ratio: 0.0
