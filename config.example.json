@@ -1,0 +1,33 @@
+{
+  "style": "ballad",
+  "separator": {
+    "backend": "htdemucs",
+    "hq_stems_backend": "htdemucs_ft"
+  },
+  "tempo": {
+    "soft_prior_min_bpm": 58.0,
+    "soft_prior_max_bpm": 136.0,
+    "half_double_jump_penalty": 2.5
+  },
+  "playability": {
+    "soft_max_span_semitones": 12,
+    "hard_max_span_semitones": 16,
+    "lh_rh_min_gap_semitones": 2,
+    "min_same_pitch_gap_ms": 15.0
+  },
+  "expression": {
+    "bass_velocity_cap_pitch": 52,
+    "bass_velocity_cap_max": 82,
+    "pedal_release_offset_ms": 0.0,
+    "pedal_press_delay_ms": 60.0
+  },
+  "audit": {
+    "staccato_threshold_ms": 80.0,
+    "chord_window_ms": 40.0,
+    "max_non_ornament_staccato_pct": 3.0,
+    "max_span_gt16_count": 0,
+    "max_dirty_pedal_pct": 3.0,
+    "min_melody_inner_vel_sep": 15.0,
+    "max_audio_duration_diff_sec": 0.15
+  }
+}

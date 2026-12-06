@@ -1,0 +1,25 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+
+# Local audio, fixtures, rendered outputs, and model weights (never commit)
+*.mp3
+*.wav
+*.flac
+*.m4a
+*.ogg
+*.mid
+*.midi
+*.npz
+fixtures/
+assets_local/
+models/
+work/
+output/
+config.json
+.env
