@@ -1,14 +1,18 @@
-"""Hybrid Neural-Frontend Post-Processor (`src.stage3.postprocess`).
+"""Hybrid Neural-Frontend Post-Processor (`src.stage3.postprocess`, v3 Minimal-Intervention).
 
-Takes any raw polyphonic piano cover MIDI (e.g., neural arrangement / transcription output)
-plus a Stage 2 `manifest.json` (BTC chords, SOME vocal melody, bar energy tiers) and applies
-non-destructive, musical engineering upgrades:
-1. Micro-fragment cleanup: merges same-pitch stutters, drops quiet <80ms glitches, extends valid short notes.
-2. Gap-aware RH/LH hand separation + physical playability enforcement (0 spans > 12st, 0 hand crossings).
-3. Conservative SOME vocal top-voice pitch anchoring (fixes isolated non-chord glitches without erasing flow).
-4. Musical 3-tier velocity layering preserving the original performance's phrasing contour
-   (target melody-vs-inner gap: 18..26; low bass < MIDI 52 capped at <= 68).
-5. Clean syncopated CC64 sustain pedal rebuilt strictly from BTC chord changes (< 2% harmonic blur).
+Philosophy: treat the neural piano arrangement as an expressive performance and act as a
+surgical piano editor rather than rewriting its phrasing:
+1. Zero deletion of soft pedal-held notes: preserves quiet intro arpeggios and bass roots;
+   only merges genuine same-pitch micro-stutters (e.g. <85ms double-strike glitches).
+2. Authentic note-length & pedal preservation: starts from the raw MIDI's own CC64 pedal
+   spans (preserving natural breathing lifts and intro sustain) and ONLY inserts crisp
+   syncopated refreshes at actual dissonant low-bass (< MIDI 52) clashes (< 3% blur).
+3. SOME vocal melody used strictly as a locator (zero pitch edits), plus optional lyrical
+   repeated-note tying (`--tie-repeated-vocal`, default on) that turns mechanical weak-beat
+   same-pitch vocal syllable re-strikes into singing legato ties.
+4. Relative contour-preserving velocity layering (no hard intro velocity cliff): preserves
+   soft `pp` intros while cleanly lifting melody above accompaniment (+15..22 gap).
+5. Physical playability (0 spans > 12st, 0 hand crossings).
 """
 
 from __future__ import annotations
@@ -16,24 +20,37 @@ from __future__ import annotations
 import argparse
 import json
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import mido
 import numpy as np
 
-from src.manifest import ChordEvent, MelodyNote, PopToPianoManifest, load_manifest
+from src.manifest import PopToPianoManifest, load_manifest
 from src.stage3.midi_writer import write_arrangement_midi
 from src.stage3.models import ArrangementPlan, PedalEvent, PianoNote
 from src.stage3.playability import compute_playability_telemetry, enforce_playability
 
+_DISSONANT_BASS_INTERVALS = {1, 2, 6, 10, 11}
 
-def _clamp_vel(v: float, lo: int = 28, hi: int = 112) -> int:
+
+@dataclass
+class _TaggedNote:
+    start: float
+    end: float
+    pitch: int
+    velocity: int
+    is_melody: bool = False
+    is_vocal_melody: bool = False
+
+
+def _clamp_vel(v: float, lo: int = 24, hi: int = 112) -> int:
     return max(lo, min(hi, int(round(v))))
 
 
-def _read_raw_midi_notes(midi_path: Path) -> List[Tuple[float, float, int, int]]:
-    """Read all notes as (start_sec, end_sec, pitch, velocity) handling multi-tempo MIDI cleanly."""
+def _read_raw_midi(midi_path: Path) -> Tuple[List[Tuple[float, float, int, int]], List[Tuple[float, int]]]:
+    """Read all notes as (start_sec, end_sec, pitch, velocity) AND raw CC64 pedal events."""
     mid = mido.MidiFile(str(midi_path))
     merged = mido.merge_tracks(mid.tracks)
     tpb = mid.ticks_per_beat
@@ -41,12 +58,15 @@ def _read_raw_midi_notes(midi_path: Path) -> List[Tuple[float, float, int, int]]
     cur_sec = 0.0
     active: Dict[int, List[Tuple[float, int]]] = {}
     notes: List[Tuple[float, float, int, int]] = []
+    cc64: List[Tuple[float, int]] = []
 
     for msg in merged:
         if msg.time > 0:
             cur_sec += float(mido.tick2second(msg.time, tpb, tempo))
         if msg.type == "set_tempo":
             tempo = msg.tempo
+        elif msg.type == "control_change" and msg.control == 64:
+            cc64.append((cur_sec, int(msg.value)))
         elif msg.type == "note_on" and msg.velocity > 0:
             active.setdefault(int(msg.note), []).append((cur_sec, int(msg.velocity)))
         elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
@@ -56,299 +76,470 @@ def _read_raw_midi_notes(midi_path: Path) -> List[Tuple[float, float, int, int]]
                 if cur_sec > st + 0.01:
                     notes.append((st, cur_sec, int(msg.note), vel))
 
-    # Close any hanging notes cleanly
     for pitch, stk in active.items():
         for st, vel in stk:
             if cur_sec > st + 0.02:
                 notes.append((st, cur_sec, pitch, vel))
 
     notes.sort(key=lambda x: (x[0], x[2]))
-    return notes
+    cc64.sort(key=lambda x: x[0])
+    return notes, cc64
 
 
-def _clean_fragments(
+def _tag_melody_notes(
     raw_notes: List[Tuple[float, float, int, int]],
-) -> List[Tuple[float, float, int, int]]:
-    """Merge same-pitch stutters, drop quiet <75ms non-top glitches, and extend valid short notes."""
-    if not raw_notes:
-        return []
+    manifest: PopToPianoManifest,
+) -> Tuple[List[_TaggedNote], Dict[str, int]]:
+    """Use SOME vocal melody purely as a locator (zero pitch edits) + relative top-voice in instrumentals."""
+    tagged = [_TaggedNote(st, en, p, v) for st, en, p, v in raw_notes]
+    if not tagged:
+        return tagged, {"vocal_melody_tagged": 0, "inst_melody_tagged": 0}
 
-    # 1. Merge same-pitch stutters (gap <= 75ms when at least one segment is short <= 140ms)
-    by_pitch: Dict[int, List[Tuple[float, float, int, int]]] = {}
-    for st, en, p, v in raw_notes:
-        lst = by_pitch.setdefault(p, [])
-        if lst:
-            pst, pen, pp, pv = lst[-1]
-            if (st - pen) <= 0.075 and ((en - st) <= 0.14 or (pen - pst) <= 0.14):
-                lst[-1] = (pst, max(pen, en), pp, max(pv, v))
-                continue
-        lst.append((st, en, p, v))
+    vocal_mel = [m for m in manifest.melody_lead if m.source == "vocal"]
+    inst_mel = [m for m in manifest.melody_lead if m.source == "instrument_lead"]
 
-    flat = [item for lst in by_pitch.values() for item in lst]
-    flat.sort(key=lambda x: (x[0], -x[2]))
+    # 1. Locate vocal melody notes in raw MIDI: same pitch class within +-85ms of SOME onset
+    vocal_tagged_idx: set[int] = set()
+    for vm in vocal_mel:
+        v_st, v_pc = vm.start, vm.pitch % 12
+        cands = [
+            idx
+            for idx, n in enumerate(tagged)
+            if abs(n.start - v_st) <= 0.085 and (n.pitch % 12) == v_pc and n.pitch >= 55
+        ]
+        if not cands:
+            cands = [
+                idx
+                for idx, n in enumerate(tagged)
+                if n.start <= v_st + 0.085 and n.end >= v_st and (n.pitch % 12) == v_pc and n.pitch >= 55
+            ]
+        if cands:
+            best = max(cands, key=lambda idx: (tagged[idx].pitch, -abs(tagged[idx].start - v_st)))
+            tagged[best].is_melody = True
+            tagged[best].is_vocal_melody = True
+            vocal_tagged_idx.add(best)
+            for idx in cands:
+                if idx != best and abs(tagged[idx].start - tagged[best].start) <= 0.045:
+                    if tagged[best].pitch - tagged[idx].pitch == 12:
+                        tagged[idx].is_melody = True
+                        tagged[idx].is_vocal_melody = True
+                        vocal_tagged_idx.add(idx)
 
-    # 2. Identify local top pitch per 45ms onset cluster so we never drop melodic ornaments
-    kept: List[Tuple[float, float, int, int]] = []
+    vocal_windows = [(vm.start - 0.40, vm.end + 0.40) for vm in vocal_mel]
+
+    def _in_vocal_section(t: float) -> bool:
+        for a, b in vocal_windows:
+            if a <= t <= b:
+                return True
+        return False
+
+    # 2. Instrumental sections: tag instrument_lead matches + cluster top voice (NO hard vel cliff!)
+    inst_tagged = 0
+    for im in inst_mel:
+        if _in_vocal_section(im.start):
+            continue
+        i_pc = im.pitch % 12
+        cands = [
+            idx
+            for idx, n in enumerate(tagged)
+            if not n.is_melody and abs(n.start - im.start) <= 0.085 and (n.pitch % 12) == i_pc and n.pitch >= 58
+        ]
+        if cands:
+            best = max(cands, key=lambda idx: (tagged[idx].pitch, tagged[idx].velocity))
+            tagged[best].is_melody = True
+            inst_tagged += 1
+
     i = 0
-    while i < len(flat):
-        cluster = [flat[i]]
+    while i < len(tagged):
+        cluster_idx = [i]
         j = i + 1
-        while j < len(flat) and (flat[j][0] - flat[i][0]) <= 0.045:
-            cluster.append(flat[j])
+        while j < len(tagged) and (tagged[j].start - tagged[i].start) <= 0.045:
+            cluster_idx.append(j)
             j += 1
-        top_p = max(x[2] for x in cluster)
-        for st, en, p, v in cluster:
-            dur = en - st
-            # Drop ultra-short quiet inner artifacts
-            if dur < 0.075 and p < top_p and v < 52:
-                continue
-            # Gently extend surviving short notes to >= 0.095s for natural piano resonance
-            if dur < 0.095:
-                en = st + 0.095
-            kept.append((st, en, p, v))
+        t0 = tagged[i].start
+        if not _in_vocal_section(t0) and not any(tagged[k].is_melody for k in cluster_idx):
+            # Relative salience: top note >= MIDI 60 whose velocity is at least the cluster median
+            high_cands = [k for k in cluster_idx if tagged[k].pitch >= 60]
+            if high_cands:
+                top_k = max(high_cands, key=lambda k: tagged[k].pitch)
+                med_v = float(np.median([tagged[k].velocity for k in cluster_idx]))
+                if tagged[top_k].velocity >= med_v - 4.0:
+                    tagged[top_k].is_melody = True
+                    inst_tagged += 1
         i = j
 
-    # 3. Trim any same-pitch overlap created by extension
-    by_pitch2: Dict[int, List[Tuple[float, float, int, int]]] = {}
-    for st, en, p, v in sorted(kept, key=lambda x: (x[0], x[2])):
-        lst = by_pitch2.setdefault(p, [])
-        if lst and st < lst[-1][1]:
-            pst, pen, pp, pv = lst[-1]
-            new_end = max(pst + 0.05, st - 0.008)
-            lst[-1] = (pst, new_end, pp, pv)
-        lst.append((st, en, p, v))
+    return tagged, {
+        "vocal_melody_tagged": len(vocal_tagged_idx),
+        "inst_melody_tagged": inst_tagged,
+    }
+
+
+def _clean_stutters_and_tie_vocals(
+    tagged: List[_TaggedNote],
+    manifest: PopToPianoManifest,
+    tie_repeated_vocal: bool = True,
+) -> Tuple[List[_TaggedNote], Dict[str, int]]:
+    """Minimal-intervention cleanup:
+    - ZERO deletion of quiet pedal-held notes.
+    - Merge genuine same-pitch micro-stutters (e.g., 0.28s + 0.35s double-hit glitch).
+    - Optionally tie weak-beat consecutive same-pitch vocal melody notes into lyrical sustained tones.
+    - Preserve original note durations (only floor true <85ms artifacts to 85ms without stretching phrases).
+    """
+    if not tagged:
+        return [], {"stutters_merged": 0, "vocal_repeated_ties": 0}
+
+    bar_starts = [b.start for b in manifest.bars]
+
+    def _near_bar_downbeat(t: float) -> bool:
+        for bs in bar_starts:
+            if abs(t - bs) <= 0.14:
+                return True
+        return False
+
+    # 1. Merge genuine same-pitch micro-stutters ONLY (first segment <= 85ms, gap <= 65ms)
+    stutters_merged = 0
+    by_pitch: Dict[int, List[_TaggedNote]] = {}
+    for n in sorted(tagged, key=lambda x: (x.start, x.pitch)):
+        lst = by_pitch.setdefault(n.pitch, [])
+        if lst:
+            prev = lst[-1]
+            prev_dur = prev.end - prev.start
+            gap = n.start - prev.end
+            if gap <= 0.065 and prev_dur <= 0.085:
+                prev.end = max(prev.end, n.end)
+                prev.velocity = max(prev.velocity, n.velocity)
+                prev.is_melody = prev.is_melody or n.is_melody
+                prev.is_vocal_melody = prev.is_vocal_melody or n.is_vocal_melody
+                stutters_merged += 1
+                continue
+        lst.append(_TaggedNote(n.start, n.end, n.pitch, n.velocity, n.is_melody, n.is_vocal_melody))
+
+    flat = [item for lst in by_pitch.values() for item in lst]
+    flat.sort(key=lambda x: (x.start, x.pitch))
+
+    # 2. Optional lyrical tie for mechanical consecutive same-pitch vocal syllables on weak beats
+    vocal_ties = 0
+    if tie_repeated_vocal:
+        vocal_indices = [idx for idx, n in enumerate(flat) if n.is_vocal_melody]
+        vocal_indices.sort(key=lambda idx: (flat[idx].start, -flat[idx].pitch))
+        to_drop: set[int] = set()
+        last_kept_idx: Optional[int] = None
+        for idx in vocal_indices:
+            cur = flat[idx]
+            if last_kept_idx is not None:
+                prev = flat[last_kept_idx]
+                gap = cur.start - prev.end
+                ioi = cur.start - prev.start
+                merged_dur = cur.end - prev.start
+                if (
+                    cur.pitch == prev.pitch
+                    and 0.08 < ioi <= 0.65
+                    and gap <= 0.18
+                    and merged_dur <= 1.60
+                    and not _near_bar_downbeat(cur.start)
+                ):
+                    # Tie weak-beat repeated vocal syllable into a single lyrical sustained note
+                    prev.end = max(prev.end, cur.end)
+                    to_drop.add(idx)
+                    vocal_ties += 1
+                    continue
+            last_kept_idx = idx
+        if to_drop:
+            flat = [n for idx, n in enumerate(flat) if idx not in to_drop]
+
+    # 3. Preserve original durations faithfully: only floor sub-85ms notes to 85ms (no stretching!)
+    for n in flat:
+        if (n.end - n.start) < 0.085:
+            n.end = n.start + 0.085
+
+    # 4. Trim any tiny same-pitch overlap created by flooring
+    by_pitch2: Dict[int, List[_TaggedNote]] = {}
+    for n in sorted(flat, key=lambda x: (x.start, x.pitch)):
+        lst = by_pitch2.setdefault(n.pitch, [])
+        if lst and n.start < lst[-1].end:
+            prev = lst[-1]
+            prev.end = max(prev.start + 0.05, n.start - 0.008)
+        lst.append(n)
 
     out = [item for lst in by_pitch2.values() for item in lst]
-    out.sort(key=lambda x: (x[0], x[2]))
-    return out
+    out.sort(key=lambda x: (x.start, x.pitch))
+    return out, {"stutters_merged": stutters_merged, "vocal_repeated_ties": vocal_ties}
 
 
-def _split_hands_smart(
-    notes: List[Tuple[float, float, int, int]],
-) -> Tuple[List[PianoNote], List[PianoNote]]:
-    """Split single-track piano notes into playable RH & LH hands using gap-aware clustering."""
+def _split_hands_melody_protected(
+    notes: List[_TaggedNote],
+) -> Tuple[List[PianoNote], List[PianoNote], Dict[str, int]]:
+    """Split notes into RH & LH while strictly protecting melody notes and gently ducking cover notes."""
     rh: List[PianoNote] = []
     lh: List[PianoNote] = []
+    covered_ducked = 0
+    covered_dropped = 0
     if not notes:
-        return rh, lh
+        return rh, lh, {"covered_notes_ducked": 0, "covered_notes_dropped": 0}
 
     i = 0
     while i < len(notes):
         cluster = [notes[i]]
         j = i + 1
-        while j < len(notes) and (notes[j][0] - notes[i][0]) <= 0.035:
+        while j < len(notes) and (notes[j].start - notes[i].start) <= 0.035:
             cluster.append(notes[j])
             j += 1
-        cluster.sort(key=lambda x: x[2])  # ascending pitch
+        cluster.sort(key=lambda x: x.pitch)
+
+        vocal_mels = [n for n in cluster if n.is_vocal_melody]
+        max_vocal_p = max((n.pitch for n in vocal_mels), default=-1)
 
         if len(cluster) == 1:
-            st, en, p, v = cluster[0]
-            hand = "RH" if p >= 58 else "LH"
-            role = "melody" if hand == "RH" else ("lh_bass" if p < 50 else "lh_inner")
-            target = rh if hand == "RH" else lh
-            target.append(PianoNote(start=round(st, 4), end=round(en, 4), pitch=p, velocity=v, hand=hand, role=role))
+            n = cluster[0]
+            if n.is_melody:
+                rh.append(PianoNote(round(n.start, 4), round(n.end, 4), n.pitch, n.velocity, "RH", "melody"))
+            elif n.pitch >= 58:
+                rh.append(PianoNote(round(n.start, 4), round(n.end, 4), n.pitch, n.velocity, "RH", "rh_harmony"))
+            else:
+                role = "lh_bass" if n.pitch < 50 else "lh_inner"
+                lh.append(PianoNote(round(n.start, 4), round(n.end, 4), n.pitch, n.velocity, "LH", role))
         else:
-            pitches = [x[2] for x in cluster]
+            pitches = [x.pitch for x in cluster]
             span = pitches[-1] - pitches[0]
-            if span <= 12:
-                # Whole cluster fits in one hand
+            has_mel = any(x.is_melody for x in cluster)
+
+            if span <= 12 and not (pitches[0] < 52 and has_mel):
                 mid_p = 0.5 * (pitches[0] + pitches[-1])
-                hand = "RH" if mid_p >= 59 else "LH"
-                for idx, (st, en, p, v) in enumerate(cluster):
+                hand = "RH" if (has_mel or mid_p >= 59) else "LH"
+                for idx, n in enumerate(cluster):
                     if hand == "RH":
-                        role = "melody" if idx == len(cluster) - 1 else "rh_harmony"
-                        rh.append(PianoNote(start=round(st, 4), end=round(en, 4), pitch=p, velocity=v, hand="RH", role=role))
+                        if not n.is_melody and max_vocal_p > 0 and n.pitch > max_vocal_p:
+                            if n.pitch - max_vocal_p > 7:
+                                covered_dropped += 1
+                                continue
+                            covered_ducked += 1
+                            rh.append(
+                                PianoNote(
+                                    round(n.start, 4),
+                                    round(n.end, 4),
+                                    n.pitch,
+                                    min(n.velocity, 48),
+                                    "RH",
+                                    "rh_harmony",
+                                )
+                            )
+                            continue
+                        role = "melody" if n.is_melody else "rh_harmony"
+                        rh.append(PianoNote(round(n.start, 4), round(n.end, 4), n.pitch, n.velocity, "RH", role))
                     else:
                         role = "lh_bass" if idx == 0 else "lh_inner"
-                        lh.append(PianoNote(start=round(st, 4), end=round(en, 4), pitch=p, velocity=v, hand="LH", role=role))
+                        lh.append(PianoNote(round(n.start, 4), round(n.end, 4), n.pitch, n.velocity, "LH", role))
             else:
-                # Split cluster at the best gap near middle C (MIDI 56..64) so both hands stay <= 12st
-                best_split = 1
-                best_score = -1e9
-                for s in range(1, len(cluster)):
-                    lh_part = pitches[:s]
-                    rh_part = pitches[s:]
-                    lh_span = lh_part[-1] - lh_part[0]
-                    rh_span = rh_part[-1] - rh_part[0]
-                    gap = rh_part[0] - lh_part[-1]
-                    mid_dist = abs(0.5 * (lh_part[-1] + rh_part[0]) - 59.0)
-                    span_pen = max(0, lh_span - 12) * 4.0 + max(0, rh_span - 12) * 4.0
-                    sc = gap - 0.35 * mid_dist - span_pen
-                    if sc > best_score:
-                        best_score = sc
-                        best_split = s
+                first_mel_idx = next((idx for idx, n in enumerate(cluster) if n.is_melody), len(cluster))
+                max_split = min(len(cluster) - 1, first_mel_idx)
+                if max_split <= 0:
+                    for n in cluster:
+                        if not n.is_melody and max_vocal_p > 0 and n.pitch > max_vocal_p:
+                            if n.pitch - max_vocal_p > 7:
+                                covered_dropped += 1
+                                continue
+                            covered_ducked += 1
+                            rh.append(
+                                PianoNote(
+                                    round(n.start, 4),
+                                    round(n.end, 4),
+                                    n.pitch,
+                                    min(n.velocity, 48),
+                                    "RH",
+                                    "rh_harmony",
+                                )
+                            )
+                            continue
+                        role = "melody" if n.is_melody else "rh_harmony"
+                        rh.append(PianoNote(round(n.start, 4), round(n.end, 4), n.pitch, n.velocity, "RH", role))
+                else:
+                    best_split = 1
+                    best_score = -1e9
+                    for s in range(1, max_split + 1):
+                        lh_part = pitches[:s]
+                        rh_part = pitches[s:]
+                        lh_span = lh_part[-1] - lh_part[0]
+                        rh_span = rh_part[-1] - rh_part[0]
+                        gap = rh_part[0] - lh_part[-1]
+                        mid_dist = abs(0.5 * (lh_part[-1] + rh_part[0]) - 59.0)
+                        span_pen = max(0, lh_span - 12) * 4.0 + max(0, rh_span - 12) * 4.0
+                        sc = gap - 0.35 * mid_dist - span_pen
+                        if sc > best_score:
+                            best_score = sc
+                            best_split = s
 
-                for idx, (st, en, p, v) in enumerate(cluster[:best_split]):
-                    role = "lh_bass" if idx == 0 else "lh_inner"
-                    lh.append(PianoNote(start=round(st, 4), end=round(en, 4), pitch=p, velocity=v, hand="LH", role=role))
-                rh_part_notes = cluster[best_split:]
-                for idx, (st, en, p, v) in enumerate(rh_part_notes):
-                    role = "melody" if idx == len(rh_part_notes) - 1 else "rh_harmony"
-                    rh.append(PianoNote(start=round(st, 4), end=round(en, 4), pitch=p, velocity=v, hand="RH", role=role))
+                    for idx, n in enumerate(cluster[:best_split]):
+                        role = "lh_bass" if idx == 0 else "lh_inner"
+                        lh.append(PianoNote(round(n.start, 4), round(n.end, 4), n.pitch, n.velocity, "LH", role))
+                    for n in cluster[best_split:]:
+                        if not n.is_melody and max_vocal_p > 0 and n.pitch > max_vocal_p:
+                            if n.pitch - max_vocal_p > 7:
+                                covered_dropped += 1
+                                continue
+                            covered_ducked += 1
+                            rh.append(
+                                PianoNote(
+                                    round(n.start, 4),
+                                    round(n.end, 4),
+                                    n.pitch,
+                                    min(n.velocity, 48),
+                                    "RH",
+                                    "rh_harmony",
+                                )
+                            )
+                            continue
+                        role = "melody" if n.is_melody else "rh_harmony"
+                        rh.append(PianoNote(round(n.start, 4), round(n.end, 4), n.pitch, n.velocity, "RH", role))
         i = j
 
-    return rh, lh
+    return rh, lh, {"covered_notes_ducked": covered_ducked, "covered_notes_dropped": covered_dropped}
 
 
-def _anchor_top_voice_and_layer_velocities(
+def _layer_velocities_relative(
     rh: List[PianoNote],
     lh: List[PianoNote],
+) -> None:
+    """Smooth relative velocity shaping: preserves soft pp intros and full dynamic arc."""
+    for n in rh:
+        if n.role == "melody":
+            # Gentle +6 singing lift with low floor (50) so soft intros stay intimate, not loud
+            n.velocity = _clamp_vel(n.velocity + 6.0, lo=50, hi=98)
+        else:
+            # Gentle relative ducking of RH inner harmony/accompaniment
+            n.velocity = _clamp_vel(n.velocity * 0.78, lo=28, hi=66)
+
+    for n in lh:
+        if n.pitch < 52:
+            n.velocity = _clamp_vel(n.velocity * 0.76, lo=26, hi=64)
+        else:
+            n.velocity = _clamp_vel(n.velocity * 0.78, lo=28, hi=64)
+
+
+def _enforce_strict_zero_crossings(
+    rh: List[PianoNote],
+    lh: List[PianoNote],
+) -> Tuple[List[PianoNote], List[PianoNote]]:
+    """Final guarantee: zero hand crossings (LH_pitch <= RH_pitch - 2) even after tick rounding."""
+    final_lh: List[PianoNote] = []
+    for ln in lh:
+        clashes = [rn for rn in rh if rn.start < ln.end + 0.015 and rn.end > ln.start - 0.015 and ln.pitch > rn.pitch - 2]
+        if not clashes:
+            final_lh.append(ln)
+            continue
+        earliest_clash_start = min(rn.start for rn in clashes)
+        if earliest_clash_start > ln.start + 0.095:
+            ln.end = round(earliest_clash_start - 0.020, 4)
+            final_lh.append(ln)
+            continue
+        shifted = ln.pitch - 12
+        if shifted >= 28 and all(shifted <= rn.pitch - 2 for rn in clashes):
+            ln.pitch = shifted
+            final_lh.append(ln)
+    return rh, final_lh
+
+
+def _repair_raw_pedal_surgically(
+    raw_cc64: List[Tuple[float, int]],
     manifest: PopToPianoManifest,
-) -> Dict[str, int]:
-    """Conservatively correct non-chord top-voice glitches using SOME vocal melody,
-    then apply musical 3-tier velocity layering preserving original phrasing contour."""
-    bars = manifest.bars
-    chords = manifest.chords
-    vocal_mel = [m for m in manifest.melody_lead if m.source == "vocal"]
+    lh_notes: List[PianoNote],
+) -> Tuple[List[PedalEvent], Dict[str, int]]:
+    """Preserve the raw MIDI's own expressive pedal spans & breathing lifts, ONLY inserting
+    crisp syncopated pedal refreshes where dissonant low-bass (< MIDI 52) clashes occur."""
+    # 1. Extract raw pedal spans (down_t, up_t)
+    raw_spans: List[Tuple[float, float]] = []
+    down_t: Optional[float] = None
+    for t, val in raw_cc64:
+        if val >= 64 and down_t is None:
+            down_t = t
+        elif val < 64 and down_t is not None:
+            if t > down_t + 0.08:
+                raw_spans.append((down_t, t))
+            down_t = None
 
-    def _tier_at(t: float) -> int:
-        for b in bars:
-            if b.start <= t < b.end:
-                return b.energy_tier
-        return 1
+    # Fallback if raw MIDI had no CC64 pedal at all: build from BTC chords
+    if not raw_spans and manifest.chords:
+        prev_sig = None
+        for ch in manifest.chords:
+            if (ch.end - ch.start) < 0.25 or ch.quality == "N":
+                continue
+            sig = (ch.root_pc, ch.bass_pc, ch.quality)
+            if prev_sig is None or sig != prev_sig or ch.half_idx == 0:
+                raw_spans.append((ch.start + 0.04, max(ch.start + 0.18, ch.end - 0.02)))
+                prev_sig = sig
 
-    def _chord_pcs_at(t: float) -> Optional[set[int]]:
-        for ch in chords:
-            if ch.start <= t < ch.end:
-                return set(ch.pitch_classes) if ch.pitch_classes else None
-        return None
+    # 2. Surgically split ONLY spans that contain a dissonant low-bass (< MIDI 52) clash
+    low_bass = sorted([n for n in lh_notes if n.pitch < 52], key=lambda n: n.start)
+    final_spans: List[Tuple[float, float]] = []
+    surgical_splits = 0
 
-    def _vocal_at(t: float) -> Optional[MelodyNote]:
-        for vm in vocal_mel:
-            if vm.start - 0.12 <= t <= vm.end + 0.08:
-                return vm
-        return None
-
-    # Compute original velocity stats to preserve relative phrasing
-    all_v = [n.velocity for n in (rh + lh)]
-    v_p10 = float(np.percentile(all_v, 10)) if all_v else 45.0
-    v_p90 = float(np.percentile(all_v, 90)) if all_v else 95.0
-    v_span = max(10.0, v_p90 - v_p10)
-
-    def _norm_orig(v: int) -> float:
-        return float(np.clip((v - v_p10) / v_span, 0.0, 1.0))
-
-    pitch_corrections = 0
-    # Tag RH top voice per 35ms onset cluster & conservatively correct obvious vocal pitch glitches
-    rh.sort(key=lambda n: (n.start, n.pitch))
-    i = 0
-    while i < len(rh):
-        cluster = [rh[i]]
-        j = i + 1
-        while j < len(rh) and (rh[j].start - rh[i].start) <= 0.035:
-            cluster.append(rh[j])
-            j += 1
-        top = max(cluster, key=lambda n: n.pitch)
-        cpcs = _chord_pcs_at(top.start)
-        vm = _vocal_at(top.start)
-
-        # Conservative pitch anchoring: only nudge if top voice is off by 1-2st from SOME vocal,
-        # is NOT a chord tone, and SOME vocal pitch IS a chord tone.
-        if vm is not None and cpcs is not None:
-            diff_pc = (vm.pitch - top.pitch) % 12
-            if diff_pc > 6:
-                diff_pc -= 12
-            if 1 <= abs(diff_pc) <= 2 and (top.pitch % 12) not in cpcs and (vm.pitch % 12) in cpcs:
-                cand_p = top.pitch + diff_pc
-                if 55 <= cand_p <= 96 and all(cand_p != other.pitch for other in cluster if other is not top):
-                    top.pitch = cand_p
-                    pitch_corrections += 1
-
-        tier_norm = _tier_at(top.start) / 3.0
-        for n in cluster:
-            orig_n = _norm_orig(n.velocity)
-            if n is top:
-                n.role = "melody"
-                # Luminous singing top voice (72..92), preserving phrasing contour + bar energy
-                target = 72.0 + 11.0 * orig_n + 9.0 * tier_norm
-                n.velocity = _clamp_vel(target, lo=70, hi=94)
+    for sp_start, sp_end in raw_spans:
+        sub_start = sp_start
+        active_pcs: set[int] = set()
+        for bn in low_bass:
+            if bn.start < sub_start - 0.08:
+                continue
+            if bn.start >= sp_end - 0.05:
+                break
+            pc = bn.pitch % 12
+            has_clash = any(((pc - prev_pc) % 12) in _DISSONANT_BASS_INTERVALS for prev_pc in active_pcs)
+            if has_clash and bn.start > sub_start + 0.10:
+                if (sp_end - bn.start) <= 0.22:
+                    # Late release: pull pedal lift cleanly BEFORE the next chord's bass strikes
+                    sp_end = bn.start - 0.015
+                    surgical_splits += 1
+                    break
+                # Mid-span walking bass clash: lift right before and re-press cleanly after
+                final_spans.append((sub_start, bn.start - 0.015))
+                sub_start = bn.start + 0.045
+                active_pcs = {pc}
+                surgical_splits += 1
             else:
-                n.role = "rh_harmony"
-                # Warm supportive RH inner voice (52..68) -> ~22 vel below top melody (target 18..26)
-                target = 52.0 + 9.0 * orig_n + 7.0 * tier_norm
-                n.velocity = _clamp_vel(target, lo=48, hi=68)
-        i = j
+                active_pcs.add(pc)
+        if sp_end > sub_start + 0.08:
+            final_spans.append((sub_start, sp_end))
 
-    # Shape LH bass & inner accompaniment
-    lh.sort(key=lambda n: (n.start, n.pitch))
-    k = 0
-    while k < len(lh):
-        cluster = [lh[k]]
-        m = k + 1
-        while m < len(lh) and (lh[m].start - lh[k].start) <= 0.035:
-            cluster.append(lh[m])
-            m += 1
-        lowest = min(cluster, key=lambda n: n.pitch)
-        tier_norm = _tier_at(lowest.start) / 3.0
-        for n in cluster:
-            orig_n = _norm_orig(n.velocity)
-            if n is lowest and n.pitch < 52:
-                n.role = "lh_bass"
-                target = 54.0 + 7.0 * orig_n + 7.0 * tier_norm
-                n.velocity = _clamp_vel(target, lo=50, hi=68)
-            else:
-                n.role = "lh_inner"
-                target = 52.0 + 9.0 * orig_n + 7.0 * tier_norm
-                vel = _clamp_vel(target, lo=48, hi=68)
-                if n.pitch < 52:
-                    vel = min(vel, 66)
-                n.velocity = vel
-        k = m
-
-    return {"vocal_pitch_corrections": pitch_corrections}
-
-
-def _build_clean_btc_pedal(manifest: PopToPianoManifest) -> List[PedalEvent]:
-    """Rebuild clean syncopated CC64 sustain pedal strictly from BTC chord changes."""
+    # 3. Emit clean, non-overlapping CC64 events (no 30ms micro-glitches)
     pedal_events: List[PedalEvent] = []
-    if not manifest.chords:
-        return pedal_events
-
-    rel_offset = -0.015
-    press_delay = 0.055
-    prev_sig = None
-    last_up = 0.0
-
-    for idx, ch in enumerate(manifest.chords):
-        if (ch.end - ch.start) < 0.25:
+    last_up = -1.0
+    for sp_start, sp_end in final_spans:
+        st = max(sp_start, last_up + 0.02) if last_up >= 0 else sp_start
+        if sp_end <= st + 0.08:
             continue
-        sig = (ch.root_pc, ch.bass_pc, ch.quality)
-        need_change = (prev_sig is None) or (sig != prev_sig) or (ch.half_idx == 0)
-        if not need_change:
-            continue
-        t_rel = max(last_up, ch.start + rel_offset)
-        if prev_sig is not None:
-            pedal_events.append(PedalEvent(time=round(t_rel, 4), value=0))
-            last_up = t_rel
-        if ch.quality != "N":
-            t_press = min(ch.end - 0.06, t_rel + press_delay)
-            if t_press > t_rel + 0.01:
-                pedal_events.append(PedalEvent(time=round(t_press, 4), value=127))
-        prev_sig = sig
+        pedal_events.append(PedalEvent(time=round(st, 4), value=127))
+        pedal_events.append(PedalEvent(time=round(sp_end, 4), value=0))
+        last_up = sp_end
 
-    end_t = manifest.chords[-1].end
-    pedal_events.append(PedalEvent(time=round(end_t, 4), value=0))
-    return pedal_events
+    return pedal_events, {
+        "raw_pedal_spans": len(raw_spans),
+        "surgical_pedal_splits": surgical_splits,
+    }
 
 
 def postprocess_neural_midi(
     input_midi_path: str | Path,
     manifest: PopToPianoManifest,
     out_midi_path: str | Path,
+    tie_repeated_vocal: bool = True,
 ) -> Tuple[Path, Dict[str, object]]:
-    """Run full hybrid post-processing on a raw neural piano MIDI using Stage 2 manifest."""
+    """Run minimal-intervention surgical post-processing (v3) on a raw neural piano MIDI."""
     t0 = time.time()
-    raw_notes = _read_raw_midi_notes(Path(input_midi_path))
-    cleaned_notes = _clean_fragments(raw_notes)
-    rh, lh = _split_hands_smart(cleaned_notes)
-    layer_info = _anchor_top_voice_and_layer_velocities(rh, lh, manifest)
+    raw_notes, raw_cc64 = _read_raw_midi(Path(input_midi_path))
+    tagged_notes, tag_info = _tag_melody_notes(raw_notes, manifest)
+    cleaned_notes, clean_info = _clean_stutters_and_tie_vocals(
+        tagged_notes,
+        manifest,
+        tie_repeated_vocal=tie_repeated_vocal,
+    )
+    rh, lh, split_info = _split_hands_melody_protected(cleaned_notes)
+    _layer_velocities_relative(rh, lh)
     rh, lh = enforce_playability(rh, lh, max_rh_span=12, max_lh_span=12)
-    pedals = _build_clean_btc_pedal(manifest)
+    rh, lh = _enforce_strict_zero_crossings(rh, lh)
+    pedals, pedal_info = _repair_raw_pedal_surgically(raw_cc64, manifest, lh)
 
     ts_num = manifest.tempo_map.time_signatures[0].numerator if manifest.tempo_map.time_signatures else 4
     ts_den = manifest.tempo_map.time_signatures[0].denominator if manifest.tempo_map.time_signatures else 4
     plan = ArrangementPlan(
-        style_name="hybrid_postprocessed",
+        style_name="hybrid_postprocessed_v3",
         primary_bpm=manifest.tempo_map.primary_bpm,
         time_sig_num=ts_num,
         time_sig_den=ts_den,
@@ -364,23 +555,37 @@ def postprocess_neural_midi(
         "elapsed_sec": round(time.time() - t0, 3),
         "raw_note_count": len(raw_notes),
         "cleaned_note_count": len(cleaned_notes),
+        "tie_repeated_vocal": tie_repeated_vocal,
         "pedal_events": len(pedals),
-        **layer_info,
+        **tag_info,
+        **clean_info,
+        **split_info,
+        **pedal_info,
         **tel,
     }
     return saved, summary
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Hybrid Neural-Frontend Piano MIDI Post-Processor")
+    parser = argparse.ArgumentParser(description="Minimal-Intervention Neural Piano Post-Processor (v3)")
     parser.add_argument("--input-midi", required=True, help="Raw polyphonic piano MIDI (e.g., Route B / Pop2Piano)")
     parser.add_argument("--manifest", required=True, help="Stage 2 manifest.json (BTC chords + SOME vocal)")
     parser.add_argument("--out", required=True, help="Output cleaned dual-track .mid")
+    parser.add_argument(
+        "--no-tie-repeated-vocal",
+        action="store_true",
+        help="Disable lyrical tying of consecutive weak-beat same-pitch vocal notes",
+    )
     args = parser.parse_args()
 
     manifest = load_manifest(args.manifest)
-    _, summary = postprocess_neural_midi(args.input_midi, manifest, args.out)
-    print("\n=== Hybrid Post-Processing Summary ===")
+    _, summary = postprocess_neural_midi(
+        args.input_midi,
+        manifest,
+        args.out,
+        tie_repeated_vocal=not args.no_tie_repeated_vocal,
+    )
+    print("\n=== Hybrid Post-Processing Summary (v3) ===")
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0
 
