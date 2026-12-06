@@ -49,6 +49,7 @@ class BackendProvenance(BaseModel):
     name: str = Field(..., min_length=1)
     version: Optional[str] = None
     weight_license: WeightLicenseTier
+    notes: Optional[str] = None
 
 
 class Provenance(BaseModel):

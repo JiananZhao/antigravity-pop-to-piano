@@ -62,7 +62,7 @@ def extract_beat_activations(
     prov = BackendProvenance(
         name="beat_this",
         version="final0",
-        weight_license="permissive",
+        weight_license="mit_with_training_data_notice",
         notes=notes + " MIT license (upstream notes training corpus includes copyrighted recordings).",
     )
     return activations, prov

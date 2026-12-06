@@ -7,6 +7,7 @@ Note on licensing:
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
 import sys
@@ -137,6 +138,9 @@ def extract_vocal_notes(
     sf.write(str(vocals_path), arr.T if arr.ndim == 2 else arr, sr, subtype="PCM_16")
 
     try:
+        missing_deps = [pkg for pkg in ("lightning", "click", "pretty_midi") if importlib.util.find_spec(pkg) is None]
+        if missing_deps:
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", *missing_deps], check=True)
         repo_dir, ckpt_path = _ensure_some_repo_and_ckpt(cache_p)
         cmd = [
             sys.executable,
@@ -186,5 +190,5 @@ def extract_vocal_notes(
         if not fallback_to_basic_pitch:
             raise
         notes, bp_prov = transcribe_basic_pitch_onnx(vocals_wav, sr, cache_dir)
-        bp_prov.notes += f" (Fallback from SOME due to: {type(exc).__name__}: {exc})"
+        bp_prov.notes = (bp_prov.notes or "") + f" (Fallback from SOME due to: {type(exc).__name__}: {exc})"
         return notes, bp_prov
