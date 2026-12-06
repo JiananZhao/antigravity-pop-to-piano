@@ -3,7 +3,7 @@
 Reads back the exported `.mid` file independently via `mido` and verifies:
 1. Physical playability: 0 spans > 16st, hand crossings == 0, <80ms non-ornament ratio < 1%.
 2. Dynamic separation: RH top-voice melody mean velocity - inner accompaniment mean velocity >= +15.
-3. Pedal clarity: fraction of CC64 sustain spans crossing >= 2 distinct low-bass pitch classes (< 2%).
+3. Pedal clarity: fraction of CC64 sustain spans with dissonant low-bass clashes (< MIDI 52).
 4. Anti-inflation Top-Voice-Only melody coverage & independent reference F0 pitch accuracy
    (compares ONLY the highest simultaneous RH pitch against `independent_ref_f0` from librosa.yin).
 5. Provenance & license-tier propagation from `manifest.json`.
@@ -167,12 +167,15 @@ def audit_midi(
         if any(rn.start < ln.end and rn.end > ln.start and ln.pitch > rn.pitch - 2 for rn in rh):
             crossings += 1
 
-    # Pedal harmonic blur: fraction of pedal spans containing >= 2 distinct low-bass pitch classes (< MIDI 52)
+    # Pedal harmonic blur: fraction of pedal spans containing dissonant low-bass clashes (< MIDI 52)
+    # (minor/major 2nd or tritone mod 12; consonant root+5th arpeggios like G2+D3 are NOT blur)
     low_bass = [n for n in lh if n.pitch < 52]
+    dissonant_intervals = {1, 2, 6, 10, 11}
     blur_spans = 0
     for p_st, p_en in pedal_spans:
-        pcs = {n.pitch % 12 for n in low_bass if n.start >= p_st - 0.08 and n.start < p_en - 0.05}
-        if len(pcs) >= 2:
+        pcs = sorted({n.pitch % 12 for n in low_bass if n.start >= p_st - 0.08 and n.start < p_en - 0.05})
+        has_clash = any(((b - a) % 12) in dissonant_intervals for idx, a in enumerate(pcs) for b in pcs[idx + 1 :])
+        if has_clash:
             blur_spans += 1
     pedal_blur_ratio = blur_spans / max(1, len(pedal_spans))
 
