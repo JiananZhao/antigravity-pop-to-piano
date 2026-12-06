@@ -29,6 +29,7 @@ class Stage1Config:
     demucs_model: str = "htdemucs"
     vocal_backend: str = "some"  # "some" | "basic-pitch"
     btc_large_voca: bool = True
+    strict: bool = True  # v2.1: fail loudly instead of silently degrading SOME / BTC
     feature_sr: int = 22050
     hop_length: int = 256
     device: Optional[str] = None
@@ -49,12 +50,10 @@ def run_stage1(cfg: Stage1Config) -> Tuple[Path, Path, Dict[str, object]]:
 
     source_id = cfg.source_id or cfg.audio_path.stem
 
-    # 1. Load stereo audio
     s = time.time()
     wav_stereo, sr, duration_sec = load_audio_stereo(cfg.audio_path, target_sr=44100)
     timings["load_audio"] = round(time.time() - s, 2)
 
-    # 2. Source separation (htdemucs / htdemucs_ft)
     s = time.time()
     stems, stem_sr, sep_prov = separate_stems_demucs(
         wav_stereo, sr, model_name=cfg.demucs_model, device=cfg.device
@@ -62,7 +61,6 @@ def run_stage1(cfg: Stage1Config) -> Tuple[Path, Path, Dict[str, object]]:
     backends["separator"] = sep_prov
     timings["source_separation"] = round(time.time() - s, 2)
 
-    # 3. Beat & downbeat activations (beat_this)
     s = time.time()
     beat_activations, beat_prov = extract_beat_activations(
         str(cfg.audio_path), device=cfg.device, duration_sec=duration_sec
@@ -70,7 +68,6 @@ def run_stage1(cfg: Stage1Config) -> Tuple[Path, Path, Dict[str, object]]:
     backends["beat_tracker"] = beat_prov
     timings["beat_this"] = round(time.time() - s, 2)
 
-    # 4. Vocal melody extraction (SOME default, Basic Pitch ONNX fallback)
     s = time.time()
     with tempfile.TemporaryDirectory(prefix="pop2piano_s1_") as tmp_dir:
         some_notes, vocal_prov = extract_vocal_notes(
@@ -79,12 +76,13 @@ def run_stage1(cfg: Stage1Config) -> Tuple[Path, Path, Dict[str, object]]:
             cache_dir=cfg.cache_dir,
             work_dir=tmp_dir,
             backend=cfg.vocal_backend,
-            fallback_to_basic_pitch=True,
+            fallback_to_basic_pitch=not cfg.strict,
         )
+    if cfg.strict and "fallback" in vocal_prov.name.lower():
+        raise RuntimeError(f"[STRICT MODE] Vocal backend degraded to {vocal_prov.name}: {vocal_prov.notes}")
     backends["vocal_melody"] = vocal_prov
     timings["vocal_melody"] = round(time.time() - s, 2)
 
-    # 5. Instrument lead & accompaniment extraction on `other` stem (Basic Pitch ONNX)
     s = time.time()
     other_notes, other_prov = transcribe_basic_pitch_onnx(
         stems["other"], stem_sr, cache_dir=cfg.cache_dir
@@ -92,15 +90,20 @@ def run_stage1(cfg: Stage1Config) -> Tuple[Path, Path, Dict[str, object]]:
     backends["instrument_lead"] = other_prov
     timings["basic_pitch_other"] = round(time.time() - s, 2)
 
-    # 6. Full chord probability matrix (BTC-ISMIR19)
     s = time.time()
     btc_probs, btc_vocab, chord_prov = extract_btc_chord_probs(
-        wav_stereo, sr, cache_dir=cfg.cache_dir, use_large_voca=cfg.btc_large_voca, device=cfg.device
+        wav_stereo,
+        sr,
+        cache_dir=cfg.cache_dir,
+        use_large_voca=cfg.btc_large_voca,
+        device=cfg.device,
+        strict=cfg.strict,
     )
+    if cfg.strict and "fallback" in chord_prov.name.lower():
+        raise RuntimeError(f"[STRICT MODE] Chord backend degraded to {chord_prov.name}: {chord_prov.notes}")
     backends["chord_recognition"] = chord_prov
     timings["btc_chords"] = round(time.time() - s, 2)
 
-    # 7. Derived acoustic features + independent ref F0 (librosa.yin)
     s = time.time()
     feats = extract_stem_features(
         stems,
@@ -148,6 +151,7 @@ def run_stage1(cfg: Stage1Config) -> Tuple[Path, Path, Dict[str, object]]:
     summary = {
         "source_id": source_id,
         "duration_sec": round(duration_sec, 2),
+        "strict": cfg.strict,
         "npz_path": str(npz_path),
         "npz_size_mb": round(npz_path.stat().st_size / (1024 * 1024), 2),
         "meta_path": str(meta_path),
@@ -172,6 +176,7 @@ def main() -> int:
     parser.add_argument("--hq-stems", action="store_true", help="Use htdemucs_ft instead of htdemucs")
     parser.add_argument("--vocal-backend", choices=["some", "basic-pitch"], default="some")
     parser.add_argument("--small-voca", action="store_true", help="Use 25-chord BTC instead of 170-chord large voca")
+    parser.add_argument("--allow-fallback", action="store_true", help="Allow silent fallback if SOME or BTC fails")
     parser.add_argument("--device", default=None, help="Force cuda or cpu")
     args = parser.parse_args()
 
@@ -183,6 +188,7 @@ def main() -> int:
         demucs_model="htdemucs_ft" if args.hq_stems else "htdemucs",
         vocal_backend=args.vocal_backend,
         btc_large_voca=not args.small_voca,
+        strict=not args.allow_fallback,
         device=args.device,
     )
     _, _, summary = run_stage1(cfg)

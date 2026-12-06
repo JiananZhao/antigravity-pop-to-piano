@@ -2,8 +2,8 @@
 
 Extracts `btc_chord_probs: float32[T_c, C]` (default 170-chord large vocabulary)
 for Stage 2 three-way chord voting (BTC probs + Bass root + Melody strong-beat pitches).
-Includes NumPy 2.x and PyTorch 2.6+ (`weights_only=False`) compatibility shims,
-plus a clean chroma-template fallback if upstream BTC weights cannot load.
+Includes NumPy 2.x and PyTorch 2.6+ (`weights_only=False`) compatibility shims.
+In `strict=True` mode (v2.1 default), raises loudly instead of silently degrading.
 """
 
 from __future__ import annotations
@@ -21,7 +21,6 @@ from src.manifest import BackendProvenance
 
 BTC_REPO_URL = "https://github.com/jayg996/BTC-ISMIR19.git"
 
-# Fallback 25-chord vocabulary (12 major, 12 minor, N)
 _PITCH_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 FALLBACK_25_VOCAB = [f"{p}:maj" for p in _PITCH_NAMES] + [f"{p}:min" for p in _PITCH_NAMES] + ["N"]
 
@@ -58,6 +57,7 @@ def extract_btc_chord_probs(
     cache_dir: str | Path,
     use_large_voca: bool = True,
     device: Optional[str] = None,
+    strict: bool = True,
 ) -> Tuple[np.ndarray, List[str], BackendProvenance]:
     """Run BTC-ISMIR19 and return (probs[T_c, C], vocab, provenance)."""
     import torch
@@ -82,7 +82,6 @@ def extract_btc_chord_probs(
         if not ckpt_path.exists():
             raise FileNotFoundError(f"BTC checkpoint missing at {ckpt_path}")
 
-        # NumPy 2.x compatibility shim for legacy BTC code
         if not hasattr(np, "float"):
             np.float = float  # type: ignore[attr-defined]
         if not hasattr(np, "int"):
@@ -97,7 +96,6 @@ def extract_btc_chord_probs(
         from utils.hparams import HParams
         from utils.mir_eval_modules import idx2chord, idx2voca_chord
 
-        # Load run_config.yaml safely with FullLoader
         cfg_path = repo_dir / "run_config.yaml"
         raw_cfg = yaml.load(cfg_path.read_text(encoding="utf-8"), Loader=yaml.FullLoader)
         config = HParams(**raw_cfg) if isinstance(raw_cfg, dict) else HParams.load(str(cfg_path))
@@ -120,7 +118,6 @@ def extract_btc_chord_probs(
         model.load_state_dict(ckpt["model"])
         model.eval()
 
-        # BTC CQT feature extraction: sr=22050, hop_length=2048, n_bins=144, bins_per_octave=24
         cqt = np.abs(
             librosa.cqt(
                 y=mono,
@@ -133,7 +130,6 @@ def extract_btc_chord_probs(
         feat = np.log(cqt + 1e-6).T.astype(np.float32)  # [T_c, 144]
         feat = (feat - float(mean)) / (float(std) + 1e-8)
 
-        # Slice into 108-frame chunks (BTC default timestep)
         timestep = int(config.model.get("timestep", 108))
         n_frames = feat.shape[0]
         pad_len = (timestep - (n_frames % timestep)) % timestep
@@ -146,9 +142,8 @@ def extract_btc_chord_probs(
         with torch.no_grad():
             for start in range(0, len(feat_pad), timestep):
                 chunk = torch.from_numpy(feat_pad[start : start + timestep]).unsqueeze(0).to(device)
-                # Extract raw logits before argmax/CRF
                 x = model.self_attn_layers(chunk)
-                logits = model.output_layer(x)  # [1, timestep, num_chords]
+                logits = model.output_layer(x)
                 probs = F.softmax(logits, dim=-1)[0].detach().cpu().numpy().astype(np.float32)
                 probs_list.append(probs)
 
@@ -166,6 +161,11 @@ def extract_btc_chord_probs(
         )
         return all_probs, vocab, prov
     except Exception as exc:
+        if strict:
+            raise RuntimeError(
+                f"[STRICT MODE] BTC-ISMIR19 failed ({type(exc).__name__}: {exc}). "
+                "Refusing silent fallback to 25-chord chroma templates."
+            ) from exc
         probs, vocab = _fallback_chroma_chord_probs(mono, hop_length=2048)
         prov = BackendProvenance(
             name="chroma-template-fallback",

@@ -1,4 +1,4 @@
-"""Stage 4 pipeline: high-fidelity SFZ piano rendering + independent anti-inflation audit."""
+"""Stage 4 end-to-end pure-CPU runner: MIDI -> Salamander Grand Piano MP3 + independent audit_report.json."""
 
 from __future__ import annotations
 
@@ -21,9 +21,11 @@ def run_stage4(
     cache_dir: Optional[str | Path] = None,
     assets_dir: str | Path = Path.home() / ".cache" / "antigravity_pop2piano" / "assets",
     sfz_path: Optional[str | Path] = None,
+    sf2_path: Optional[str | Path] = None,
     skip_render: bool = False,
+    strict: bool = True,
 ) -> Dict[str, object]:
-    """Render MIDI -> 320k MP3 (unless skip_render) and emit audit_report.json."""
+    """Render MIDI (unless skip_render=True) and run independent anti-inflation audit."""
     manifest = load_manifest(manifest_path) if manifest_path else None
     bundle = load_features_cache(cache_dir) if cache_dir else None
 
@@ -34,6 +36,8 @@ def run_stage4(
             out_mp3_path=out_mp3_path,
             assets_dir=assets_dir,
             sfz_path=sfz_path,
+            sf2_path=sf2_path,
+            strict=strict,
         )
 
     report = audit_midi(
@@ -42,20 +46,23 @@ def run_stage4(
         features_bundle=bundle,
         render_info=render_info,
         out_json_path=audit_out_path,
+        strict=strict,
     )
     return report
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Stage 4 Piano Render (-14 LUFS MP3) & Audit Gate")
-    parser.add_argument("--midi", required=True, help="Input dual-track .mid from Stage 3")
+    parser = argparse.ArgumentParser(description="Stage 4 Pure-CPU Render & Independent Anti-Inflation Audit")
+    parser.add_argument("--midi", required=True, help="Path to Stage 3 arrangement .mid")
     parser.add_argument("--audit-out", required=True, help="Output path for audit_report.json")
     parser.add_argument("--out-mp3", default=None, help="Output path for mastered 320 kbps .mp3")
     parser.add_argument("--manifest", default=None, help="Optional Stage 2 manifest.json (for provenance)")
-    parser.add_argument("--cache-dir", default=None, help="Optional Stage 1 cache dir (for independent F0 pitch audit)")
+    parser.add_argument("--cache-dir", default=None, help="Optional Stage 1 cache dir (for independent ref F0 audit)")
     parser.add_argument("--assets-dir", default=str(Path.home() / ".cache" / "antigravity_pop2piano" / "assets"))
-    parser.add_argument("--sfz-path", default=None, help="Optional explicit path to Salamander .sfz file")
-    parser.add_argument("--skip-render", action="store_true", help="Run MIDI audit only without audio rendering")
+    parser.add_argument("--sfz-path", default=None, help="Explicit path to Salamander Grand Piano .sfz")
+    parser.add_argument("--sf2-path", default=None, help="Explicit path to Salamander Grand Piano .sf2")
+    parser.add_argument("--skip-render", action="store_true", help="Run MIDI audit only without MP3 rendering")
+    parser.add_argument("--allow-fallback", action="store_true", help="Disable strict mode fallback checks")
     args = parser.parse_args()
 
     report = run_stage4(
@@ -66,7 +73,9 @@ def main() -> int:
         cache_dir=args.cache_dir,
         assets_dir=args.assets_dir,
         sfz_path=args.sfz_path,
+        sf2_path=args.sf2_path,
         skip_render=args.skip_render,
+        strict=not args.allow_fallback,
     )
     print("\n=== Stage 4 Audit Report ===")
     print(json.dumps(report, indent=2, ensure_ascii=False))

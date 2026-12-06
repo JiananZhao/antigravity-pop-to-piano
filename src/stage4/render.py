@@ -1,9 +1,10 @@
 """High-fidelity MIDI-to-MP3 piano rendering & -14 LUFS concert-hall mastering.
 
-Enforces:
-- `sfizz_render --use-eot` with `stdout=DEVNULL, stderr=DEVNULL` (prevents notebook log floods).
-- Warm concert-hall stereo reverb + EBU R128 `-14 LUFS / -1.0 dBTP` loudness normalization.
-- 320 kbps MP3 export + output duration sanity check against MIDI duration.
+Enforces (v2.1):
+- Priority 1: `sfizz_render --use-eot` + Salamander Grand Piano V3 SFZ (`stdout/stderr=DEVNULL`).
+- Priority 2: `fluidsynth` + Salamander Grand Piano V3 SF2 (16 velocity layers Yamaha C5).
+- In `strict=True` mode (default), refuses silent fallback to `FluidR3_GM.sf2`.
+- Warm concert-hall stereo reverb + EBU R128 `-14 LUFS / -1.0 dBTP` loudness normalization -> 320 kbps MP3.
 """
 
 from __future__ import annotations
@@ -17,7 +18,12 @@ from typing import Dict, Optional
 import mido
 import soundfile as sf
 
-from src.stage4.assets import ensure_salamander_sfz, find_fluidsynth_and_sf2, find_sfizz_render
+from src.stage4.assets import (
+    ensure_salamander_sf2,
+    ensure_salamander_sfz,
+    find_fluidsynth_and_sf2,
+    find_sfizz_render,
+)
 
 
 def _probe_audio_duration(path: Path) -> float:
@@ -51,12 +57,14 @@ def render_midi_to_mp3(
     out_mp3_path: str | Path,
     assets_dir: str | Path = Path.home() / ".cache" / "antigravity_pop2piano" / "assets",
     sfz_path: Optional[str | Path] = None,
+    sf2_path: Optional[str | Path] = None,
     sample_rate: int = 44100,
     target_lufs: float = -14.0,
     true_peak_db: float = -1.0,
     keep_wav_path: Optional[str | Path] = None,
+    strict: bool = True,
 ) -> Dict[str, object]:
-    """Render MIDI to high-fidelity mastered 320 kbps MP3."""
+    """Render MIDI to high-fidelity mastered 320 kbps MP3 using Salamander Grand Piano V3."""
     mid_p = Path(midi_path)
     mp3_p = Path(out_mp3_path)
     mp3_p.parent.mkdir(parents=True, exist_ok=True)
@@ -74,7 +82,9 @@ def render_midi_to_mp3(
         renderer_used = ""
 
         sfizz = find_sfizz_render()
-        if sfizz:
+        fs = shutil.which("fluidsynth")
+
+        if sfizz and not sf2_path:
             sfz_file = Path(sfz_path) if sfz_path else ensure_salamander_sfz(assets_dir)
             cmd = [
                 sfizz,
@@ -92,35 +102,48 @@ def render_midi_to_mp3(
             if proc.returncode != 0 or not raw_wav.exists():
                 raise RuntimeError(f"sfizz_render failed (exit={proc.returncode}) for {mid_p}")
             renderer_used = f"sfizz_render ({sfz_file.name})"
-        else:
-            fs, sf2 = find_fluidsynth_and_sf2()
-            if not fs or not sf2:
-                raise RuntimeError(
-                    "Neither sfizz_render nor fluidsynth+FluidR3_GM.sf2 found. "
-                    "Install sfizz or fluidsynth + fluid-soundfont-gm."
-                )
+        elif fs:
+            if sf2_path:
+                chosen_sf2 = Path(sf2_path)
+            else:
+                try:
+                    chosen_sf2 = ensure_salamander_sf2(assets_dir)
+                except Exception as exc:
+                    if strict:
+                        raise RuntimeError(
+                            f"[STRICT MODE] Failed to load Salamander Grand Piano V3 SF2 ({exc}). "
+                            "Refusing silent fallback to FluidR3_GM.sf2."
+                        ) from exc
+                    _, fallback_sf2 = find_fluidsynth_and_sf2()
+                    if fallback_sf2 is None:
+                        raise RuntimeError("No fallback SF2 available for fluidsynth.") from exc
+                    chosen_sf2 = fallback_sf2
             cmd = [
                 fs,
                 "-ni",
+                "-g",
+                "0.85",
                 "-F",
                 str(raw_wav),
                 "-r",
                 str(sample_rate),
-                str(sf2),
+                str(chosen_sf2),
                 str(mid_p),
             ]
             proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if proc.returncode != 0 or not raw_wav.exists():
                 raise RuntimeError(f"fluidsynth failed (exit={proc.returncode}) for {mid_p}")
-            renderer_used = f"fluidsynth ({sf2.name})"
+            renderer_used = f"fluidsynth ({chosen_sf2.name})"
+        else:
+            raise RuntimeError(
+                "Neither sfizz_render nor fluidsynth found. Install fluidsynth (recommended) or sfizz."
+            )
 
         raw_dur = _probe_audio_duration(raw_wav)
 
-        # Concert hall ambience + EBU R128 -14 LUFS / -1.0 dBTP mastering -> 320 kbps MP3
         af_chain = (
-            "aecho=0.85:0.88:42|78:0.22|0.14,"
-            "highpass=f=28,"
-            f"loudnorm=I={target_lufs}:TP={true_peak_db}:LRA=11"
+            "aecho=0.8:0.88:42|78:0.18|0.12,"
+            f"loudnorm=I={target_lufs}:TP={true_peak_db}:LRA=14:linear=true"
         )
         ff_cmd = [
             ffmpeg,
@@ -129,25 +152,23 @@ def render_midi_to_mp3(
             str(raw_wav),
             "-af",
             af_chain,
-            "-ar",
-            str(sample_rate),
-            "-ac",
-            "2",
+            "-codec:a",
+            "libmp3lame",
             "-b:a",
             "320k",
             str(mp3_p),
         ]
-        ff_proc = subprocess.run(ff_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        ff_proc = subprocess.run(ff_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if ff_proc.returncode != 0 or not mp3_p.exists():
-            raise RuntimeError(f"ffmpeg mastering failed:\n{ff_proc.stderr[-600:]}")
+            raise RuntimeError(f"ffmpeg mastering failed (exit={ff_proc.returncode}) for {mp3_p}")
 
         if keep_wav_path is not None:
-            wav_dst = Path(keep_wav_path)
-            wav_dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(raw_wav, wav_dst)
+            keep_p = Path(keep_wav_path)
+            keep_p.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(raw_wav, keep_p)
 
     mp3_dur = _probe_audio_duration(mp3_p)
-    duration_ok = (mp3_dur >= max(1.0, midi_dur * 0.90)) if midi_dur > 0 else (mp3_dur > 0)
+    dur_ok = bool(mp3_dur > 0.5 and abs(mp3_dur - midi_dur) <= max(6.0, 0.08 * midi_dur))
 
     return {
         "renderer": renderer_used,
@@ -155,6 +176,6 @@ def render_midi_to_mp3(
         "raw_wav_duration_sec": round(raw_dur, 2),
         "mp3_duration_sec": round(mp3_dur, 2),
         "mp3_size_mb": round(mp3_p.stat().st_size / (1024 * 1024), 2),
-        "duration_verified": bool(duration_ok),
+        "duration_verified": dur_ok,
         "output_mp3": str(mp3_p),
     }

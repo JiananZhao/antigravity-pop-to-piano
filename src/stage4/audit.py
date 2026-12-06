@@ -1,12 +1,13 @@
 """Stage 4 anti-inflation independent MIDI audit gate (`audit_report.json`).
 
 Reads back the exported `.mid` file independently via `mido` and verifies:
-1. Physical playability: 0 spans > 16st, hand crossings == 0, <80ms non-ornament ratio < 1%.
+1. Physical playability: 0 spans > 16st, hand crossings == 0, <80ms non-ornament ratio < 5%.
 2. Dynamic separation: RH top-voice melody mean velocity - inner accompaniment mean velocity >= +15.
-3. Pedal clarity: fraction of CC64 sustain spans with dissonant low-bass clashes (< MIDI 52).
+3. Pedal clarity: fraction of CC64 sustain spans with dissonant low-bass clashes (< MIDI 52) < 3%.
 4. Anti-inflation Top-Voice-Only melody coverage & independent reference F0 pitch accuracy
    (compares ONLY the highest simultaneous RH pitch against `independent_ref_f0` from librosa.yin).
-5. Provenance & license-tier propagation from `manifest.json`.
+5. Strict backend integrity (v2.1): flags any silent fallback backend or FluidR3_GM degradation.
+6. Provenance & license-tier propagation from `manifest.json`.
 """
 
 from __future__ import annotations
@@ -37,7 +38,6 @@ def _parse_midi_tracks(midi_path: Path) -> Tuple[List[_MidNote], List[_MidNote],
     mid = mido.MidiFile(str(midi_path))
     tpb = mid.ticks_per_beat
 
-    # Build tempo map from Track 0 (or merged)
     tempo = 500000
     for msg in mid.tracks[0]:
         if msg.type == "set_tempo":
@@ -84,7 +84,6 @@ def _parse_midi_tracks(midi_path: Path) -> Tuple[List[_MidNote], List[_MidNote],
             all_cc64.extend(cc)
         all_cc64.sort(key=lambda x: x[0])
 
-    # Pair CC64 down (>=64) -> up (<64) into pedal spans
     pedal_spans: List[Tuple[float, float]] = []
     down_t: Optional[float] = None
     for t, val in all_cc64:
@@ -120,6 +119,7 @@ def audit_midi(
     features_bundle: Optional[FeaturesCacheBundle] = None,
     render_info: Optional[Dict[str, object]] = None,
     out_json_path: Optional[str | Path] = None,
+    strict: bool = True,
 ) -> Dict[str, object]:
     """Run full independent anti-inflation audit on exported MIDI and optionally save JSON."""
     mid_p = Path(midi_path)
@@ -130,12 +130,9 @@ def audit_midi(
     lh_spans = _hand_spans(lh)
     spans_over_16 = sum(1 for s in (rh_spans + lh_spans) if s > 16)
 
-    # Short staccato glitches (< 80ms)
     short_lt_80 = sum(1 for n in all_notes if (n.end - n.start) < 0.080)
     short_ratio = short_lt_80 / max(1, len(all_notes))
 
-    # Top-voice vs inner-voice velocity separation (independent of Stage 3 role labels!)
-    # Top voice = highest pitch in each RH onset cluster (35ms window)
     top_vels: List[int] = []
     inner_vels: List[int] = []
     i = 0
@@ -152,7 +149,6 @@ def audit_midi(
                 inner_vels.append(n.velocity)
         i = j
 
-    # Add non-bass LH inner notes (or upper LH notes) to inner velocity pool
     for n in lh:
         if n.pitch >= 45:
             inner_vels.append(n.velocity)
@@ -161,14 +157,11 @@ def audit_midi(
     inner_vel_mean = float(np.mean(inner_vels)) if inner_vels else 0.0
     vel_gap = top_vel_mean - inner_vel_mean
 
-    # Hand crossings
     crossings = 0
     for ln in lh:
         if any(rn.start < ln.end and rn.end > ln.start and ln.pitch > rn.pitch - 2 for rn in rh):
             crossings += 1
 
-    # Pedal harmonic blur: fraction of pedal spans containing dissonant low-bass clashes (< MIDI 52)
-    # (minor/major 2nd or tritone mod 12; consonant root+5th arpeggios like G2+D3 are NOT blur)
     low_bass = [n for n in lh if n.pitch < 52]
     dissonant_intervals = {1, 2, 6, 10, 11}
     blur_spans = 0
@@ -179,14 +172,12 @@ def audit_midi(
             blur_spans += 1
     pedal_blur_ratio = blur_spans / max(1, len(pedal_spans))
 
-    # Anti-inflation Top-Voice-Only melody coverage & independent ref F0 pitch accuracy
     melody_audit: Dict[str, object] = {}
     if features_bundle is not None and features_bundle.independent_ref_f0 is not None:
         ft = features_bundle.frame_times
         ref_f0 = features_bundle.independent_ref_f0
         voiced_idx = np.where(ref_f0 > 65.0)[0]
         if len(voiced_idx) > 0:
-            # Build frame-level RH Top-Voice pitch array (0 = silent)
             top_pitch_grid = np.zeros(len(ft), dtype=np.int16)
             for n in rh:
                 i0 = int(np.searchsorted(ft, n.start))
@@ -199,7 +190,6 @@ def audit_midi(
             covered_mask = voiced_top > 0
             coverage = float(np.mean(covered_mask))
 
-            # Pitch accuracy (mod 12 within +-1 semitone) on covered voiced frames
             if np.any(covered_mask):
                 ref_midi = np.round(69.0 + 12.0 * np.log2(ref_f0[voiced_idx[covered_mask]] / 440.0)).astype(np.int16)
                 arr_midi = voiced_top[covered_mask]
@@ -216,7 +206,6 @@ def audit_midi(
                 "top_voice_pitch_accuracy_1st": round(pitch_acc_1st, 4),
             }
 
-    # Evaluate hard CI gates
     failed_gates: List[str] = []
     if spans_over_16 > 0:
         failed_gates.append(f"spans_over_16st={spans_over_16} (must be 0)")
@@ -226,11 +215,26 @@ def audit_midi(
         failed_gates.append(f"short_note_ratio_lt_80ms={short_ratio:.4f} (threshold < 0.05)")
     if vel_gap < 15.0:
         failed_gates.append(f"velocity_separation_gap={vel_gap:.2f} (threshold >= 15.0)")
-    if pedal_blur_ratio >= 0.05:
-        failed_gates.append(f"pedal_blur_ratio={pedal_blur_ratio:.4f} (threshold < 0.05)")
+    if pedal_blur_ratio >= 0.03:
+        failed_gates.append(f"pedal_blur_ratio={pedal_blur_ratio:.4f} (threshold < 0.03)")
+
+    if strict:
+        if manifest is not None:
+            for b_key, b_prov in manifest.provenance.backends.items():
+                if "fallback" in b_prov.name.lower():
+                    failed_gates.append(f"degraded_backend[{b_key}]={b_prov.name} (strict mode forbids fallback)")
+        if render_info is not None:
+            renderer_str = str(render_info.get("renderer", ""))
+            if "fluidr3_gm" in renderer_str.lower():
+                failed_gates.append(f"degraded_renderer={renderer_str} (strict mode requires Salamander Grand Piano)")
+        if melody_audit and int(melody_audit.get("voiced_frames", 0)) >= 2000:
+            acc = float(melody_audit.get("top_voice_pitch_accuracy_1st", 0.0))
+            if acc < 0.60:
+                failed_gates.append(f"top_voice_pitch_accuracy_1st={acc:.4f} (threshold >= 0.60)")
 
     report: Dict[str, object] = {
         "midi_file": mid_p.name,
+        "strict": strict,
         "passed": len(failed_gates) == 0,
         "failed_gates": failed_gates,
         "metrics": {

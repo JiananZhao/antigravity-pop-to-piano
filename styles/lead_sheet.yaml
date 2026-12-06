@@ -1,0 +1,24 @@
+name: lead_sheet
+description: Clean verification style (monophonic RH melody + sustained LH block chords) for ear-checking Stage 1 & Stage 2 ground truth.
+
+textures_by_tier:
+  0: block_chord
+  1: block_chord
+  2: block_chord
+  3: block_chord
+
+allow_extensions: true
+rh_inner_harmony_min_tier: 99
+climax_octave_melody: false
+fill_enabled: false
+swing_ratio: 0.0
+
+melody_vel_range: [84, 96]
+bass_vel_range: [66, 76]
+inner_vel_range: [64, 72]
+low_bass_midi_cap: 52
+low_bass_vel_cap: 76
+
+pedal_enabled: true
+pedal_release_offset_ms: -15.0
+pedal_press_delay_ms: 55.0
