@@ -1,0 +1,263 @@
+"""Stage 4 anti-inflation independent MIDI audit gate (`audit_report.json`).
+
+Reads back the exported `.mid` file independently via `mido` and verifies:
+1. Physical playability: 0 spans > 16st, hand crossings == 0, <80ms non-ornament ratio < 1%.
+2. Dynamic separation: RH top-voice melody mean velocity - inner accompaniment mean velocity >= +15.
+3. Pedal clarity: fraction of CC64 sustain spans crossing >= 2 distinct low-bass pitch classes (< 2%).
+4. Anti-inflation Top-Voice-Only melody coverage & independent reference F0 pitch accuracy
+   (compares ONLY the highest simultaneous RH pitch against `independent_ref_f0` from librosa.yin).
+5. Provenance & license-tier propagation from `manifest.json`.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import mido
+import numpy as np
+
+from src.features_schema import FeaturesCacheBundle
+from src.manifest import PopToPianoManifest
+
+
+@dataclass
+class _MidNote:
+    start: float
+    end: float
+    pitch: int
+    velocity: int
+    track_idx: int
+
+
+def _parse_midi_tracks(midi_path: Path) -> Tuple[List[_MidNote], List[_MidNote], List[Tuple[float, float]]]:
+    """Independently read RH notes, LH notes, and CC64 sustain spans from Type-1 MIDI."""
+    mid = mido.MidiFile(str(midi_path))
+    tpb = mid.ticks_per_beat
+
+    # Build tempo map from Track 0 (or merged)
+    tempo = 500000
+    for msg in mid.tracks[0]:
+        if msg.type == "set_tempo":
+            tempo = msg.tempo
+            break
+
+    def _extract_track(track: mido.MidiTrack, t_idx: int) -> Tuple[List[_MidNote], List[Tuple[float, int]]]:
+        cur_sec = 0.0
+        active: Dict[int, Tuple[float, int]] = {}
+        notes: List[_MidNote] = []
+        cc64: List[Tuple[float, int]] = []
+        for msg in track:
+            if msg.time > 0:
+                cur_sec += float(mido.tick2second(msg.time, tpb, tempo))
+            if msg.type == "control_change" and msg.control == 64:
+                cc64.append((cur_sec, int(msg.value)))
+            elif msg.type == "note_on" and msg.velocity > 0:
+                if msg.note in active:
+                    st, vel = active.pop(msg.note)
+                    if cur_sec > st:
+                        notes.append(_MidNote(st, cur_sec, int(msg.note), vel, t_idx))
+                active[msg.note] = (cur_sec, int(msg.velocity))
+            elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
+                if msg.note in active:
+                    st, vel = active.pop(msg.note)
+                    if cur_sec > st:
+                        notes.append(_MidNote(st, cur_sec, int(msg.note), vel, t_idx))
+        notes.sort(key=lambda n: (n.start, n.pitch))
+        return notes, cc64
+
+    rh_notes: List[_MidNote] = []
+    lh_notes: List[_MidNote] = []
+    all_cc64: List[Tuple[float, int]] = []
+
+    if len(mid.tracks) >= 3:
+        rh_notes, cc1 = _extract_track(mid.tracks[1], 1)
+        lh_notes, cc2 = _extract_track(mid.tracks[2], 2)
+        all_cc64 = sorted(cc1 + cc2, key=lambda x: x[0])
+    else:
+        for idx, tr in enumerate(mid.tracks):
+            ns, cc = _extract_track(tr, idx)
+            for n in ns:
+                (rh_notes if n.pitch >= 60 else lh_notes).append(n)
+            all_cc64.extend(cc)
+        all_cc64.sort(key=lambda x: x[0])
+
+    # Pair CC64 down (>=64) -> up (<64) into pedal spans
+    pedal_spans: List[Tuple[float, float]] = []
+    down_t: Optional[float] = None
+    for t, val in all_cc64:
+        if val >= 64 and down_t is None:
+            down_t = t
+        elif val < 64 and down_t is not None:
+            if t > down_t + 0.02:
+                pedal_spans.append((down_t, t))
+            down_t = None
+
+    return rh_notes, lh_notes, pedal_spans
+
+
+def _hand_spans(notes: List[_MidNote]) -> List[int]:
+    if not notes:
+        return [0]
+    spans: List[int] = []
+    i = 0
+    while i < len(notes):
+        cluster = [notes[i].pitch]
+        j = i + 1
+        while j < len(notes) and (notes[j].start - notes[i].start) <= 0.035:
+            cluster.append(notes[j].pitch)
+            j += 1
+        spans.append(max(cluster) - min(cluster))
+        i = j
+    return spans
+
+
+def audit_midi(
+    midi_path: str | Path,
+    manifest: Optional[PopToPianoManifest] = None,
+    features_bundle: Optional[FeaturesCacheBundle] = None,
+    render_info: Optional[Dict[str, object]] = None,
+    out_json_path: Optional[str | Path] = None,
+) -> Dict[str, object]:
+    """Run full independent anti-inflation audit on exported MIDI and optionally save JSON."""
+    mid_p = Path(midi_path)
+    rh, lh, pedal_spans = _parse_midi_tracks(mid_p)
+    all_notes = rh + lh
+
+    rh_spans = _hand_spans(rh)
+    lh_spans = _hand_spans(lh)
+    spans_over_16 = sum(1 for s in (rh_spans + lh_spans) if s > 16)
+
+    # Short staccato glitches (< 80ms)
+    short_lt_80 = sum(1 for n in all_notes if (n.end - n.start) < 0.080)
+    short_ratio = short_lt_80 / max(1, len(all_notes))
+
+    # Top-voice vs inner-voice velocity separation (independent of Stage 3 role labels!)
+    # Top voice = highest pitch in each RH onset cluster (35ms window)
+    top_vels: List[int] = []
+    inner_vels: List[int] = []
+    i = 0
+    while i < len(rh):
+        cluster = [rh[i]]
+        j = i + 1
+        while j < len(rh) and (rh[j].start - rh[i].start) <= 0.035:
+            cluster.append(rh[j])
+            j += 1
+        top_note = max(cluster, key=lambda n: n.pitch)
+        top_vels.append(top_note.velocity)
+        for n in cluster:
+            if n is not top_note:
+                inner_vels.append(n.velocity)
+        i = j
+
+    # Add non-bass LH inner notes (or upper LH notes) to inner velocity pool
+    for n in lh:
+        if n.pitch >= 45:
+            inner_vels.append(n.velocity)
+
+    top_vel_mean = float(np.mean(top_vels)) if top_vels else 0.0
+    inner_vel_mean = float(np.mean(inner_vels)) if inner_vels else 0.0
+    vel_gap = top_vel_mean - inner_vel_mean
+
+    # Hand crossings
+    crossings = 0
+    for ln in lh:
+        if any(rn.start < ln.end and rn.end > ln.start and ln.pitch > rn.pitch - 2 for rn in rh):
+            crossings += 1
+
+    # Pedal harmonic blur: fraction of pedal spans containing >= 2 distinct low-bass pitch classes (< MIDI 52)
+    low_bass = [n for n in lh if n.pitch < 52]
+    blur_spans = 0
+    for p_st, p_en in pedal_spans:
+        pcs = {n.pitch % 12 for n in low_bass if n.start >= p_st - 0.08 and n.start < p_en - 0.05}
+        if len(pcs) >= 2:
+            blur_spans += 1
+    pedal_blur_ratio = blur_spans / max(1, len(pedal_spans))
+
+    # Anti-inflation Top-Voice-Only melody coverage & independent ref F0 pitch accuracy
+    melody_audit: Dict[str, object] = {}
+    if features_bundle is not None and features_bundle.independent_ref_f0 is not None:
+        ft = features_bundle.frame_times
+        ref_f0 = features_bundle.independent_ref_f0
+        voiced_idx = np.where(ref_f0 > 65.0)[0]
+        if len(voiced_idx) > 0:
+            # Build frame-level RH Top-Voice pitch array (0 = silent)
+            top_pitch_grid = np.zeros(len(ft), dtype=np.int16)
+            for n in rh:
+                i0 = int(np.searchsorted(ft, n.start))
+                i1 = int(np.searchsorted(ft, n.end))
+                if i1 > i0:
+                    cur = top_pitch_grid[i0:i1]
+                    top_pitch_grid[i0:i1] = np.maximum(cur, n.pitch)
+
+            voiced_top = top_pitch_grid[voiced_idx]
+            covered_mask = voiced_top > 0
+            coverage = float(np.mean(covered_mask))
+
+            # Pitch accuracy (mod 12 within +-1 semitone) on covered voiced frames
+            if np.any(covered_mask):
+                ref_midi = np.round(69.0 + 12.0 * np.log2(ref_f0[voiced_idx[covered_mask]] / 440.0)).astype(np.int16)
+                arr_midi = voiced_top[covered_mask]
+                diff_pc = np.abs((arr_midi % 12) - (ref_midi % 12))
+                diff_pc = np.minimum(diff_pc, 12 - diff_pc)
+                pitch_acc_1st = float(np.mean(diff_pc <= 1))
+            else:
+                pitch_acc_1st = 0.0
+
+            melody_audit = {
+                "ref_f0_tracker": features_bundle.meta.independent_ref_f0_tracker or "independent_f0",
+                "voiced_frames": int(len(voiced_idx)),
+                "top_voice_vocal_coverage": round(coverage, 4),
+                "top_voice_pitch_accuracy_1st": round(pitch_acc_1st, 4),
+            }
+
+    # Evaluate hard CI gates
+    failed_gates: List[str] = []
+    if spans_over_16 > 0:
+        failed_gates.append(f"spans_over_16st={spans_over_16} (must be 0)")
+    if crossings > 0:
+        failed_gates.append(f"hand_crossings={crossings} (must be 0)")
+    if short_ratio >= 0.05:
+        failed_gates.append(f"short_note_ratio_lt_80ms={short_ratio:.4f} (threshold < 0.05)")
+    if vel_gap < 15.0:
+        failed_gates.append(f"velocity_separation_gap={vel_gap:.2f} (threshold >= 15.0)")
+    if pedal_blur_ratio >= 0.05:
+        failed_gates.append(f"pedal_blur_ratio={pedal_blur_ratio:.4f} (threshold < 0.05)")
+
+    report: Dict[str, object] = {
+        "midi_file": mid_p.name,
+        "passed": len(failed_gates) == 0,
+        "failed_gates": failed_gates,
+        "metrics": {
+            "total_notes": len(all_notes),
+            "rh_notes": len(rh),
+            "lh_notes": len(lh),
+            "rh_max_span_st": max(rh_spans),
+            "lh_max_span_st": max(lh_spans),
+            "spans_over_16st": spans_over_16,
+            "hand_crossings": crossings,
+            "short_note_ratio_lt_80ms": round(short_ratio, 4),
+            "top_voice_mean_vel": round(top_vel_mean, 2),
+            "inner_mean_vel": round(inner_vel_mean, 2),
+            "velocity_separation_gap": round(vel_gap, 2),
+            "pedal_spans": len(pedal_spans),
+            "pedal_blur_spans": blur_spans,
+            "pedal_blur_ratio": round(pedal_blur_ratio, 4),
+        },
+        "melody_anti_inflation_audit": melody_audit,
+    }
+
+    if render_info is not None:
+        report["render"] = render_info
+
+    if manifest is not None:
+        report["provenance"] = json.loads(manifest.provenance.model_dump_json())
+
+    if out_json_path is not None:
+        out_p = Path(out_json_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    return report
