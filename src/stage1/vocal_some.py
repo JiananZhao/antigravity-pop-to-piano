@@ -138,7 +138,7 @@ def extract_vocal_notes(
     sf.write(str(vocals_path), arr.T if arr.ndim == 2 else arr, sr, subtype="PCM_16")
 
     try:
-        missing_deps = [pkg for pkg in ("lightning", "click", "pretty_midi") if importlib.util.find_spec(pkg) is None]
+        missing_deps = [pip_name for mod, pip_name in (("lightning", "lightning"), ("click", "click"), ("pretty_midi", "pretty_midi"), ("parselmouth", "praat-parselmouth")) if importlib.util.find_spec(mod) is None]
         if missing_deps:
             subprocess.run([sys.executable, "-m", "pip", "install", "-q", *missing_deps], check=True)
         repo_dir, ckpt_path = _ensure_some_repo_and_ckpt(cache_p)

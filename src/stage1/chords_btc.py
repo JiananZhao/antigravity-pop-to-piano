@@ -8,6 +8,7 @@ plus a clean chroma-template fallback if upstream BTC weights cannot load.
 
 from __future__ import annotations
 
+import importlib.util
 import subprocess
 import sys
 from pathlib import Path
@@ -73,6 +74,8 @@ def extract_btc_chord_probs(
 
     cache_p = Path(cache_dir)
     try:
+        if importlib.util.find_spec("mir_eval") is None:
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "mir_eval"], check=True)
         repo_dir = _ensure_btc_repo(cache_p)
         ckpt_name = "btc_model_large_voca.pt" if use_large_voca else "btc_model.pt"
         ckpt_path = repo_dir / "test" / ckpt_name
