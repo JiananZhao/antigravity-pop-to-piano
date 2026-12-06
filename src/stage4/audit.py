@@ -162,6 +162,7 @@ def audit_midi(
         if any(rn.start < ln.end and rn.end > ln.start and ln.pitch > rn.pitch - 2 for rn in rh):
             crossings += 1
 
+    # Pedal harmonic blur: fraction of pedal spans containing dissonant low-bass clashes (< MIDI 52)
     low_bass = [n for n in lh if n.pitch < 52]
     dissonant_intervals = {1, 2, 6, 10, 11}
     blur_spans = 0
@@ -172,6 +173,7 @@ def audit_midi(
             blur_spans += 1
     pedal_blur_ratio = blur_spans / max(1, len(pedal_spans))
 
+    # Anti-inflation Top-Voice-Only melody coverage & independent ref F0 pitch accuracy
     melody_audit: Dict[str, object] = {}
     if features_bundle is not None and features_bundle.independent_ref_f0 is not None:
         ft = features_bundle.frame_times
@@ -206,6 +208,64 @@ def audit_midi(
                 "top_voice_pitch_accuracy_1st": round(pitch_acc_1st, 4),
             }
 
+    # Instrumental melody smoothness & chord-tone alignment audit (closes vocal-only blindspot)
+    inst_audit: Dict[str, object] = {}
+    if manifest is not None and manifest.melody_lead:
+        inst_notes = [m for m in manifest.melody_lead if m.source == "instrument_lead"]
+        if len(inst_notes) >= 2:
+            consec_pairs = 0
+            leaps_gt_9 = 0
+            for idx in range(1, len(inst_notes)):
+                gap = inst_notes[idx].start - inst_notes[idx - 1].end
+                if gap < 1.2:
+                    consec_pairs += 1
+                    if abs(inst_notes[idx].pitch - inst_notes[idx - 1].pitch) > 9:
+                        leaps_gt_9 += 1
+            leap_ratio = leaps_gt_9 / max(1, consec_pairs)
+        else:
+            consec_pairs = 0
+            leaps_gt_9 = 0
+            leap_ratio = 0.0
+
+        long_inst = [m for m in inst_notes if (m.end - m.start) >= 0.25]
+        long_on_chord = 0
+        for m in long_inst:
+            ch = next((c for c in manifest.chords if c.start <= m.start < c.end), None)
+            if ch is not None and ch.pitch_classes and (m.pitch % 12) in ch.pitch_classes:
+                long_on_chord += 1
+        long_chord_ratio = long_on_chord / max(1, len(long_inst))
+
+        inst_audit = {
+            "inst_note_count": len(inst_notes),
+            "inst_consec_pairs": consec_pairs,
+            "inst_leaps_gt_9st": leaps_gt_9,
+            "inst_large_leap_ratio_gt_9st": round(leap_ratio, 4),
+            "inst_long_notes_ge_250ms": len(long_inst),
+            "inst_long_note_chord_tone_ratio": round(long_chord_ratio, 4),
+        }
+
+    # LH triad 3rd coverage (detects hollow 1-5-8 power-chord regression in block_chord/chords)
+    lh_chord_groups = 0
+    lh_groups_with_third = 0
+    if lh and manifest is not None and manifest.chords:
+        k_i = 0
+        while k_i < len(lh):
+            grp = [lh[k_i]]
+            k_j = k_i + 1
+            while k_j < len(lh) and (lh[k_j].start - lh[k_i].start) <= 0.080:
+                grp.append(lh[k_j])
+                k_j += 1
+            if len(grp) >= 3:
+                lh_chord_groups += 1
+                ch = next((c for c in manifest.chords if c.start - 0.05 <= grp[0].start < c.end), None)
+                ref_pc = ch.root_pc if (ch is not None and ch.quality != "N") else (min(n.pitch for n in grp) % 12)
+                ivs = {(n.pitch - ref_pc) % 12 for n in grp}
+                if 3 in ivs or 4 in ivs or 5 in ivs:  # major 3rd, minor 3rd, or sus4
+                    lh_groups_with_third += 1
+            k_i = k_j
+    lh_triad_third_ratio = lh_groups_with_third / max(1, lh_chord_groups)
+
+    # Evaluate hard CI gates (v2.1.1 tightened)
     failed_gates: List[str] = []
     if spans_over_16 > 0:
         failed_gates.append(f"spans_over_16st={spans_over_16} (must be 0)")
@@ -219,18 +279,33 @@ def audit_midi(
         failed_gates.append(f"pedal_blur_ratio={pedal_blur_ratio:.4f} (threshold < 0.03)")
 
     if strict:
+        # Block silent backend fallbacks in provenance
         if manifest is not None:
             for b_key, b_prov in manifest.provenance.backends.items():
                 if "fallback" in b_prov.name.lower():
                     failed_gates.append(f"degraded_backend[{b_key}]={b_prov.name} (strict mode forbids fallback)")
+        # Block FluidR3_GM degradation in render
         if render_info is not None:
             renderer_str = str(render_info.get("renderer", ""))
             if "fluidr3_gm" in renderer_str.lower():
                 failed_gates.append(f"degraded_renderer={renderer_str} (strict mode requires Salamander Grand Piano)")
+        # Catch broken melody transcription via independent ref F0 (on real tracks with >= 2000 voiced frames)
         if melody_audit and int(melody_audit.get("voiced_frames", 0)) >= 2000:
             acc = float(melody_audit.get("top_voice_pitch_accuracy_1st", 0.0))
             if acc < 0.60:
                 failed_gates.append(f"top_voice_pitch_accuracy_1st={acc:.4f} (threshold >= 0.60)")
+        # Catch choppy/erratic instrumental lead (closes vocal-only blindspot)
+        if inst_audit and int(inst_audit.get("inst_consec_pairs", 0)) >= 20:
+            lr = float(inst_audit.get("inst_large_leap_ratio_gt_9st", 0.0))
+            if lr >= 0.15:
+                failed_gates.append(f"inst_large_leap_ratio_gt_9st={lr:.4f} (threshold < 0.15)")
+        if inst_audit and int(inst_audit.get("inst_long_notes_ge_250ms", 0)) >= 10:
+            cr = float(inst_audit.get("inst_long_note_chord_tone_ratio", 0.0))
+            if cr < 0.65:
+                failed_gates.append(f"inst_long_note_chord_tone_ratio={cr:.4f} (threshold >= 0.65)")
+        # Catch hollow 1-5-8 power-chord regression in block-chord LH voicings
+        if lh_chord_groups >= 10 and lh_triad_third_ratio < 0.80:
+            failed_gates.append(f"lh_triad_third_coverage={lh_triad_third_ratio:.4f} (threshold >= 0.80)")
 
     report: Dict[str, object] = {
         "midi_file": mid_p.name,
@@ -252,8 +327,11 @@ def audit_midi(
             "pedal_spans": len(pedal_spans),
             "pedal_blur_spans": blur_spans,
             "pedal_blur_ratio": round(pedal_blur_ratio, 4),
+            "lh_chord_groups": lh_chord_groups,
+            "lh_triad_third_coverage": round(lh_triad_third_ratio, 4),
         },
         "melody_anti_inflation_audit": melody_audit,
+        "instrumental_melody_audit": inst_audit,
     }
 
     if render_info is not None:

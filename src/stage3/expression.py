@@ -101,10 +101,18 @@ def apply_expression_and_pedal(
 
     prev_sig = None
     last_up_time = 0.0
+    hold_count = 0
+    is_lead_sheet = style.name == "lead_sheet"
     for idx, ch in enumerate(manifest.chords):
+        if is_lead_sheet and (ch.end - ch.start) < 0.25:
+            continue
         sig = (ch.root_pc, ch.bass_pc, ch.quality)
-        # Re-pedal whenever harmony/bass changes OR at the start of every new bar (prevents mud)
-        need_change = (idx == 0) or (sig != prev_sig) or (ch.half_idx == 0)
+        # Lead sheet holds identical chords cleanly across barlines (up to 4 slots = 2 bars)
+        if is_lead_sheet:
+            need_change = (prev_sig is None) or (sig != prev_sig) or (hold_count >= 4)
+        else:
+            need_change = (idx == 0) or (sig != prev_sig) or (ch.half_idx == 0)
+        hold_count = 1 if need_change else (hold_count + 1)
         if not need_change:
             continue
 

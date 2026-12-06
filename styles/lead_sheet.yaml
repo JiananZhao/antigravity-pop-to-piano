@@ -13,11 +13,11 @@ climax_octave_melody: false
 fill_enabled: false
 swing_ratio: 0.0
 
-melody_vel_range: [84, 96]
-bass_vel_range: [66, 76]
-inner_vel_range: [64, 72]
+melody_vel_range: [78, 90]
+bass_vel_range: [46, 54]
+inner_vel_range: [44, 52]
 low_bass_midi_cap: 52
-low_bass_vel_cap: 76
+low_bass_vel_cap: 54
 
 pedal_enabled: true
 pedal_release_offset_ms: -15.0

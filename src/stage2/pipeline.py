@@ -23,6 +23,7 @@ def run_stage2_from_bundle(bundle: FeaturesCacheBundle) -> Tuple[PopToPianoManif
     meta = bundle.meta
     dur = meta.audio_duration_sec
 
+    # 1. Tempo grid & section-smoothed bar energy/groove
     tempo_map, bars = build_tempo_and_bars(
         beat_activations=bundle.beat_activations,
         frame_times=bundle.frame_times,
@@ -32,6 +33,7 @@ def run_stage2_from_bundle(bundle: FeaturesCacheBundle) -> Tuple[PopToPianoManif
         duration_sec=dur,
     )
 
+    # 2. Segmented key detection
     key_segments = detect_key_segments(
         chroma_other=bundle.chroma_other,
         cqt_bass=bundle.cqt_bass,
@@ -40,9 +42,10 @@ def run_stage2_from_bundle(bundle: FeaturesCacheBundle) -> Tuple[PopToPianoManif
         duration_sec=dur,
     )
 
-    melody_lead, vocal_rests = fuse_dual_melody(
+    # 3a. Initial vocal-guided three-way chord voting (avoids noisy polyphonic `other` notes biasing chords)
+    vocal_only_mel, _ = fuse_dual_melody(
         vocal_raw_notes=meta.some_raw_notes,
-        other_raw_notes=meta.basic_pitch_other_notes,
+        other_raw_notes=[],
         primary_bpm=tempo_map.primary_bpm,
         beats_sec=tempo_map.beats_sec,
         frame_times=bundle.frame_times,
@@ -59,8 +62,21 @@ def run_stage2_from_bundle(bundle: FeaturesCacheBundle) -> Tuple[PopToPianoManif
         frame_times=bundle.frame_times,
         bars=bars,
         key_segments=key_segments,
-        melody_lead=melody_lead,
+        melody_lead=vocal_only_mel,
         duration_sec=dur,
+    )
+
+    # 3b. Full chord-aware dual-track melody fusion (smooth instrumental lead + chorus reuse)
+    melody_lead, vocal_rests = fuse_dual_melody(
+        vocal_raw_notes=meta.some_raw_notes,
+        other_raw_notes=meta.basic_pitch_other_notes,
+        primary_bpm=tempo_map.primary_bpm,
+        beats_sec=tempo_map.beats_sec,
+        frame_times=bundle.frame_times,
+        voc_rms=bundle.stem_rms[0],
+        other_rms=bundle.stem_rms[3],
+        chords=chords,
+        bars=bars,
     )
 
     manifest = PopToPianoManifest(
