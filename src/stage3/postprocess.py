@@ -23,8 +23,8 @@ import mido
 import numpy as np
 
 from src.manifest import ChordEvent, MelodyNote, PopToPianoManifest, load_manifest
-from src.stage3.midi_writer import export_arrangement_midi
-from src.stage3.models import PedalEvent, PianoNote
+from src.stage3.midi_writer import write_arrangement_midi
+from src.stage3.models import ArrangementPlan, PedalEvent, PianoNote
 from src.stage3.playability import compute_playability_telemetry, enforce_playability
 
 
@@ -345,14 +345,18 @@ def postprocess_neural_midi(
     rh, lh = enforce_playability(rh, lh, max_rh_span=12, max_lh_span=12)
     pedals = _build_clean_btc_pedal(manifest)
 
-    saved = export_arrangement_midi(
-        manifest=manifest,
+    ts_num = manifest.tempo_map.time_signatures[0].numerator if manifest.tempo_map.time_signatures else 4
+    ts_den = manifest.tempo_map.time_signatures[0].denominator if manifest.tempo_map.time_signatures else 4
+    plan = ArrangementPlan(
+        style_name="hybrid_postprocessed",
+        primary_bpm=manifest.tempo_map.primary_bpm,
+        time_sig_num=ts_num,
+        time_sig_den=ts_den,
         rh_notes=rh,
         lh_notes=lh,
         pedal_events=pedals,
-        out_path=out_midi_path,
-        style_name="hybrid_postprocessed",
     )
+    saved = write_arrangement_midi(plan, out_midi_path)
     tel = compute_playability_telemetry(rh, lh)
     summary: Dict[str, object] = {
         "input_midi": str(input_midi_path),
